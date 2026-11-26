@@ -31,6 +31,23 @@ def _find_cursor_pivot(scene, location, rotation):
     return None
 
 
+def _reference_local_center(obj, use_object_origin=False):
+    if use_object_origin or obj.type == 'EMPTY':
+        return Vector((0.0, 0.0, 0.0))
+    return sum((Vector(corner) for corner in obj.bound_box), Vector()) / 8.0
+
+
+def _reference_extent(obj, context):
+    extent = max(obj.dimensions)
+    if extent < 1e-6:
+        extent = max(
+            (max(item.dimensions) for item in context.selected_objects
+             if item.type == 'MESH'),
+            default=1.0,
+        )
+    return max(extent, 1e-3)
+
+
 class QuickMirrorRuntimeState(PropertyGroup):
     running: BoolProperty(options={'SKIP_SAVE'})
     area_pointer: StringProperty(options={'SKIP_SAVE'})
@@ -44,12 +61,13 @@ class QuickMirrorRuntimeState(PropertyGroup):
     base_bisect_axes: StringProperty(options={'SKIP_SAVE'})
     targets_json: StringProperty(options={'SKIP_SAVE'})
     reference_object: StringProperty(options={'SKIP_SAVE'})
+    reference_is_pivot: BoolProperty(options={'SKIP_SAVE'})
 
 
 class OBJECT_OT_QuickMirrorGesture(Operator):
     bl_idname = "object.quick_mirror_gesture"
     bl_label = "快速镜像"
-    bl_description = "在视口中拖动鼠标，按当前视角推断镜像轴并添加 Mirror 修改器"
+    bl_description = "最后选中的网格物体或纯轴空物体可作为镜像基准；拖动鼠标推断镜像轴"
     bl_options = {'REGISTER', 'UNDO'}
 
     use_3d_cursor: BoolProperty(name="3D 游标", default=False)
@@ -73,6 +91,7 @@ class OBJECT_OT_QuickMirrorGesture(Operator):
     )
     targets_json: StringProperty(options={'HIDDEN'})
     reference_object: StringProperty(options={'HIDDEN'})
+    reference_is_pivot: BoolProperty(options={'HIDDEN'})
 
     def draw(self, context):
         layout = self.layout
@@ -127,6 +146,7 @@ class OBJECT_OT_QuickMirrorGesture(Operator):
         state.base_bisect_axes = ""
         state.targets_json = ""
         state.reference_object = ""
+        state.reference_is_pivot = False
         for window in context.window_manager.windows:
             for area in window.screen.areas:
                 if (area.type == 'VIEW_3D'
@@ -175,13 +195,13 @@ class OBJECT_OT_QuickMirrorGesture(Operator):
 
     def _draw_axis_indicator(self, context, state, region, shader):
         obj = bpy.data.objects.get(state.reference_object)
-        if obj is None or obj.type != 'MESH':
+        if obj is None or obj.type not in {'MESH', 'EMPTY'}:
             return
 
         area = context.area
         region_3d = area.spaces.active.region_3d
-        bounds_center = sum((Vector(corner) for corner in obj.bound_box), Vector()) / 8.0
-        axis_origin_world = obj.matrix_world @ bounds_center
+        local_center = _reference_local_center(obj, state.reference_is_pivot)
+        axis_origin_world = obj.matrix_world @ local_center
         axis_origin_screen = bpy_extras.view3d_utils.location_3d_to_region_2d(
             region, region_3d, axis_origin_world
         )
@@ -201,7 +221,7 @@ class OBJECT_OT_QuickMirrorGesture(Operator):
             ('Y', Vector((0.0, 1.0, 0.0))),
             ('Z', Vector((0.0, 0.0, 1.0))),
         )
-        step = max(max(obj.dimensions), 1e-3) * 0.35
+        step = _reference_extent(obj, context) * 0.35
         draw_lines = []
         labels = []
         for axis_name, local_axis in local_axes:
@@ -268,14 +288,14 @@ class OBJECT_OT_QuickMirrorGesture(Operator):
         blf.disable(0, blf.SHADOW)
 
     @staticmethod
-    def _infer_axis(context, obj, drag):
+    def _infer_axis(context, obj, drag, use_object_origin=False):
         region = next((item for item in context.area.regions if item.type == 'WINDOW'), None)
         if region is None:
             return None
 
         region_3d = context.area.spaces.active.region_3d
-        bounds_center = sum((Vector(corner) for corner in obj.bound_box), Vector()) / 8.0
-        world_center = obj.matrix_world @ bounds_center
+        local_center = _reference_local_center(obj, use_object_origin)
+        world_center = obj.matrix_world @ local_center
         center_screen = bpy_extras.view3d_utils.location_3d_to_region_2d(
             region, region_3d, world_center
         )
@@ -287,7 +307,7 @@ class OBJECT_OT_QuickMirrorGesture(Operator):
             return None
         drag_direction.normalize()
 
-        step = max(max(obj.dimensions), 1e-3) * 0.5
+        step = _reference_extent(obj, context) * 0.5
         best_axis = None
         best_score = -1.0
         local_axes = (
@@ -315,8 +335,27 @@ class OBJECT_OT_QuickMirrorGesture(Operator):
         return best_axis
 
     def invoke(self, context, event):
-        targets = [obj for obj in context.selected_objects if obj.type == 'MESH']
-        reference = context.active_object if context.active_object in targets else targets[0]
+        selected_meshes = [obj for obj in context.selected_objects if obj.type == 'MESH']
+        active = context.active_object
+        active_is_plain_axes = (
+            active is not None
+            and active.type == 'EMPTY'
+            and active.empty_display_type == 'PLAIN_AXES'
+        )
+        active_is_mesh_pivot = (
+            active in selected_meshes and len(selected_meshes) > 1
+        )
+        self.reference_is_pivot = bool(
+            selected_meshes and (active_is_plain_axes or active_is_mesh_pivot)
+        )
+        if self.reference_is_pivot:
+            reference = active
+            targets = [obj for obj in selected_meshes if obj != reference]
+            if not self.use_3d_cursor:
+                self.mirror_object_name = reference.name
+        else:
+            targets = selected_meshes
+            reference = active if active in targets else targets[0]
         self.targets_json = json.dumps([obj.name for obj in targets], ensure_ascii=False)
         self.reference_object = reference.name
         self.cursor_location = tuple(context.scene.cursor.location)
@@ -330,6 +369,7 @@ class OBJECT_OT_QuickMirrorGesture(Operator):
         state.area_pointer = str(context.area.as_pointer())
         state.targets_json = self.targets_json
         state.reference_object = self.reference_object
+        state.reference_is_pivot = self.reference_is_pivot
         state.anchor_ready = False
         state.preview_axis = ""
 
@@ -340,8 +380,10 @@ class OBJECT_OT_QuickMirrorGesture(Operator):
                 reference.matrix_world.to_quaternion(),
             )
         else:
-            pivot_object = bpy.data.objects.get(self.mirror_object_name)
-        existing = next((item for item in reference.modifiers
+            pivot_object = (reference if self.reference_is_pivot
+                            else bpy.data.objects.get(self.mirror_object_name))
+        settings_object = targets[0] if self.reference_is_pivot else reference
+        existing = next((item for item in settings_object.modifiers
                          if item.type == 'MIRROR'
                          and item.mirror_object == pivot_object), None)
         base_axes = list(existing.use_axis) if existing is not None else [False] * 3
@@ -401,7 +443,8 @@ class OBJECT_OT_QuickMirrorGesture(Operator):
         current_x = event.mouse_x - region.x
         current_y = event.mouse_y - region.y
         reference = bpy.data.objects.get(state.reference_object)
-        if reference is None or reference.type != 'MESH':
+        valid_reference_types = {'MESH', 'EMPTY'} if state.reference_is_pivot else {'MESH'}
+        if reference is None or reference.type not in valid_reference_types:
             self._clear_runtime(context, state)
             self.report({'WARNING'}, "激活物体不可用，快速镜像已取消")
             return {'CANCELLED'}
@@ -419,7 +462,9 @@ class OBJECT_OT_QuickMirrorGesture(Operator):
         state.mouse_x = current_x
         state.mouse_y = current_y
         if drag.length >= _PREVIEW_THRESHOLD:
-            preview_axis = self._infer_axis(context, reference, drag)
+            preview_axis = self._infer_axis(
+                context, reference, drag, state.reference_is_pivot
+            )
             state.preview_axis = preview_axis or ""
             if preview_axis is not None:
                 base_axes = json.loads(state.base_axes)
@@ -452,7 +497,7 @@ class OBJECT_OT_QuickMirrorGesture(Operator):
         if drag.length < _APPLY_RADIUS:
             return {'RUNNING_MODAL'}
 
-        axis = self._infer_axis(context, reference, drag)
+        axis = self._infer_axis(context, reference, drag, state.reference_is_pivot)
         if axis is None:
             self._clear_runtime(context, state)
             self.report({'WARNING'}, "无法从当前视角识别镜像轴，请调整视角或取消重试")
@@ -470,6 +515,7 @@ class OBJECT_OT_QuickMirrorGesture(Operator):
 
         self.targets_json = state.targets_json
         self.reference_object = state.reference_object
+        self.reference_is_pivot = state.reference_is_pivot
         self._clear_runtime(context, state)
         return self.execute(context)
 
@@ -489,11 +535,15 @@ class OBJECT_OT_QuickMirrorGesture(Operator):
             return {'CANCELLED'}
 
         reference = bpy.data.objects.get(self.reference_object) if self.reference_object else targets[0]
-        if reference is None or reference.type != 'MESH':
+        valid_reference_types = {'MESH', 'EMPTY'} if self.reference_is_pivot else {'MESH'}
+        if reference is None or reference.type not in valid_reference_types:
             self.report({'WARNING'}, "无法找到用于推断镜像轴的激活物体")
             return {'CANCELLED'}
 
-        mirror_object = bpy.data.objects.get(self.mirror_object_name)
+        mirror_object = (None if self.use_3d_cursor
+                         else bpy.data.objects.get(self.mirror_object_name))
+        if mirror_object is None and self.reference_is_pivot:
+            mirror_object = reference
         if self.use_3d_cursor:
             cursor_rotation = reference.matrix_world.to_quaternion()
             mirror_object = _find_cursor_pivot(

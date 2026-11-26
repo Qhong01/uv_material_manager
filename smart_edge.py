@@ -144,14 +144,11 @@ class MESH_OT_uvmm_smart_edge(Operator):
         # An edge loop converted to a region has selected faces; convert that
         # region back to its boundary loop on the next invocation.
         if edge_mode and not face_mode:
-            if selected_faces:
-                return bpy.ops.mesh.region_to_loop()
-
-            if len(selected_edges) == 1 and _is_face_diagonal(selected_edges[0]):
+            if selected_edges and all(_is_face_diagonal(edge) for edge in selected_edges):
                 result = bmesh.ops.rotate_edges(bm, edges=selected_edges, use_ccw=True)
                 rotated_edges = result.get('edges', ())
                 if not rotated_edges:
-                    self.report({'WARNING'}, "当前拓扑无法切换这条内部边")
+                    self.report({'WARNING'}, "当前拓扑无法切换所选对角边")
                     return {'CANCELLED'}
                 bm.select_history.clear()
                 for vert in selected_verts:
@@ -163,6 +160,9 @@ class MESH_OT_uvmm_smart_edge(Operator):
                 bm.normal_update()
                 bmesh.update_edit_mesh(obj.data, loop_triangles=True, destructive=True)
                 return {'FINISHED'}
+
+            if selected_faces:
+                return bpy.ops.mesh.region_to_loop()
 
             if _is_closed_edge_loop(selected_edges):
                 return bpy.ops.mesh.loop_to_region(select_bigger=False)

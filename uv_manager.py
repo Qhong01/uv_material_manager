@@ -675,10 +675,76 @@ class UV_UL_LayersList(UIList):
 # UV复制粘贴功能
 # =========================================================================
 
+def _is_uv_loop_selected(loop_uv):
+    return any(
+        getattr(loop_uv, attribute, False)
+        for attribute in ('uv_select_vert', 'uv_select_edge', 'select', 'select_edge')
+    )
+
+
+def _uv_faces_share_island(face_a, face_b, edge, uv_layer):
+    loop_a = next((loop for loop in face_a.loops if loop.edge == edge), None)
+    loop_b = next((loop for loop in face_b.loops if loop.edge == edge), None)
+    if loop_a is None or loop_b is None:
+        return False
+
+    uv_a = {
+        loop_a.vert: loop_a[uv_layer].uv,
+        loop_a.link_loop_next.vert: loop_a.link_loop_next[uv_layer].uv,
+    }
+    uv_b = {
+        loop_b.vert: loop_b[uv_layer].uv,
+        loop_b.link_loop_next.vert: loop_b.link_loop_next[uv_layer].uv,
+    }
+    return all((uv_a[vert] - uv_b[vert]).length < 1e-6 for vert in edge.verts)
+
+
+def _selected_uv_islands(bm, uv_layer, use_uv_select_sync):
+    visible_faces = [face for face in bm.faces if not face.hide]
+    seed_faces = set()
+    for face in visible_faces:
+        mesh_selected = (
+            use_uv_select_sync
+            and (face.select
+                 or any(vert.select for vert in face.verts)
+                 or any(edge.select for edge in face.edges))
+        )
+        uv_selected = any(_is_uv_loop_selected(loop[uv_layer]) for loop in face.loops)
+        if mesh_selected or uv_selected:
+            seed_faces.add(face)
+
+    if not seed_faces:
+        return []
+
+    adjacent = {face: set() for face in visible_faces}
+    for edge in bm.edges:
+        linked_faces = [face for face in edge.link_faces if not face.hide]
+        for index, face_a in enumerate(linked_faces):
+            for face_b in linked_faces[index + 1:]:
+                if _uv_faces_share_island(face_a, face_b, edge, uv_layer):
+                    adjacent[face_a].add(face_b)
+                    adjacent[face_b].add(face_a)
+
+    islands = []
+    unvisited_seeds = set(seed_faces)
+    while unvisited_seeds:
+        seed = unvisited_seeds.pop()
+        island_faces = {seed}
+        stack = [seed]
+        while stack:
+            face = stack.pop()
+            for neighbor in adjacent[face] - island_faces:
+                island_faces.add(neighbor)
+                stack.append(neighbor)
+        unvisited_seeds.difference_update(island_faces)
+        islands.append(sorted(island_faces, key=lambda face: face.index))
+    return islands
+
+
 class UV_OT_CopyActiveLayer(Operator):
     bl_idname = "uv.copy_active_layer_pro"
     bl_label = "复制UV层"
-    bl_description = "复制所有选中物体当前激活UV层的数据（若在编辑模式下有选中的面或UV块，则仅复制选中的部分）"
+    bl_description = "编辑模式下有选中的UV岛时只复制这些岛；未选中UV岛时复制完整UV层"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -702,8 +768,9 @@ class UV_OT_CopyActiveLayer(Operator):
         active_obj = context.view_layer.objects.active
 
         total_copied_faces = 0
+        total_copied_islands = 0
         total_copied_objs = 0
-        any_partial = False
+        any_selected_islands = False
 
         for obj in selected_objs:
             uv_layer = obj.data.uv_layers.active
@@ -720,21 +787,30 @@ class UV_OT_CopyActiveLayer(Operator):
                 bm.from_mesh(mesh)
 
             bm.faces.ensure_lookup_table()
+            bm.faces.index_update()
+            bm.verts.index_update()
             uv_layer_bm = bm.loops.layers.uv.active
             if not uv_layer_bm:
                 if not is_in_edit:
                     bm.free()
                 continue
 
-            # 检测是否有局部选中的面或选中的UV顶点/块
-            selected_faces = []
+            selected_islands = []
             if is_in_edit:
-                selected_faces = [f for f in bm.faces if f.select or any(l.uv_select_vert for l in f.loops)]
+                selected_islands = _selected_uv_islands(
+                    bm,
+                    uv_layer_bm,
+                    getattr(context.tool_settings, 'use_uv_select_sync', False),
+                )
 
-            is_partial = len(selected_faces) > 0 and len(selected_faces) < len(bm.faces)
+            is_partial = bool(selected_islands)
             if is_partial:
-                any_partial = True
-                faces_to_record = selected_faces
+                any_selected_islands = True
+                faces_to_record = sorted(
+                    {face for island in selected_islands for face in island},
+                    key=lambda face: face.index,
+                )
+                total_copied_islands += len(selected_islands)
             else:
                 faces_to_record = list(bm.faces)
 
@@ -742,7 +818,8 @@ class UV_OT_CopyActiveLayer(Operator):
             for f in faces_to_record:
                 face_data[f.index] = {
                     'uv': [tuple(l[uv_layer_bm].uv) for l in f.loops],
-                    'pin_uv': [l[uv_layer_bm].pin_uv for l in f.loops]
+                    'pin_uv': [l[uv_layer_bm].pin_uv for l in f.loops],
+                    'verts': [l.vert.index for l in f.loops],
                 }
 
             all_loops = [loop for face in bm.faces for loop in face.loops]
@@ -759,6 +836,7 @@ class UV_OT_CopyActiveLayer(Operator):
                 'loop_count': len(all_loops),
                 'face_count': len(faces_to_record),
                 'is_partial': is_partial,
+                'island_count': len(selected_islands) if is_partial else 0,
                 'face_data': face_data,
                 'uv': uv_data,
                 'pin_uv': pin_uv
@@ -778,7 +856,7 @@ class UV_OT_CopyActiveLayer(Operator):
         payload = {
             'by_name': copied_by_name,
             'primary': primary_data,
-            'is_partial': any_partial,
+            'is_partial': any_selected_islands,
             'mesh_name': primary_data['mesh_name'],
             'vertex_count': primary_data['vertex_count'],
             'loop_count': primary_data['loop_count'],
@@ -788,9 +866,12 @@ class UV_OT_CopyActiveLayer(Operator):
 
         context.scene.um_props.copied_uv_data = json.dumps(payload)
 
-        if any_partial:
-            self.report({'INFO'}, f"已复制 {total_copied_objs} 个物体中选中的 {total_copied_faces} 个 UV 块/面数据")
-            set_uv_status(context, f"已复制 {total_copied_objs} 个物体的 {total_copied_faces} 个 UV 块/面")
+        if any_selected_islands:
+            self.report(
+                {'INFO'},
+                f"已复制 {total_copied_islands} 个选中 UV 岛（共 {total_copied_faces} 个面）",
+            )
+            set_uv_status(context, f"已复制 {total_copied_islands} 个选中 UV 岛")
         else:
             self.report({'INFO'}, f"已完整复制 {total_copied_objs} 个物体的当前UV层数据")
             set_uv_status(context, f"已复制 {total_copied_objs} 个物体的当前 UV 层")
@@ -800,7 +881,7 @@ class UV_OT_CopyActiveLayer(Operator):
 class UV_OT_PasteToActiveLayer(Operator):
     bl_idname = "uv.paste_to_active_layer_pro"
     bl_label = "粘贴UV层"
-    bl_description = "将复制的UV数据粘贴到所有选中物体的当前激活UV层"
+    bl_description = "按复制时记录的范围粘贴UV；局部复制只粘贴对应UV岛，整层复制则粘贴整层"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -831,6 +912,7 @@ class UV_OT_PasteToActiveLayer(Operator):
             active_obj = context.view_layer.objects.active
             processed = 0
             partial_pasted = False
+            pasted_island_count = 0
 
             for obj in selected_objs:
                 mesh = obj.data
@@ -856,6 +938,11 @@ class UV_OT_PasteToActiveLayer(Operator):
                     self.report({'WARNING'}, f"拓扑不匹配或未找到对应数据：{obj.name}")
                     continue
 
+                if (data_to_use.get('vertex_count') != vert_cnt
+                        or data_to_use.get('loop_count') != loop_cnt):
+                    self.report({'WARNING'}, f"拓扑不匹配，已跳过：{obj.name}")
+                    continue
+
                 is_in_edit = (obj.mode == 'EDIT')
                 if is_in_edit:
                     bm = bmesh.from_edit_mesh(mesh)
@@ -864,25 +951,60 @@ class UV_OT_PasteToActiveLayer(Operator):
                     bm.from_mesh(mesh)
 
                 bm.faces.ensure_lookup_table()
+                bm.faces.index_update()
+                bm.verts.index_update()
+                is_partial = bool(data_to_use.get('is_partial')
+                                  and 'face_data' in data_to_use)
+                partial_faces = []
+                if is_partial:
+                    face_data = data_to_use['face_data']
+                    for f_idx_str, f_info in face_data.items():
+                        try:
+                            f_idx = int(f_idx_str)
+                        except (TypeError, ValueError):
+                            partial_faces = []
+                            break
+                        if not (0 <= f_idx < len(bm.faces)):
+                            partial_faces = []
+                            break
+                        face = bm.faces[f_idx]
+                        uv_list = f_info.get('uv', [])
+                        pin_list = f_info.get('pin_uv', [])
+                        vert_indices = f_info.get('verts')
+                        if (len(face.loops) != len(uv_list)
+                                or (pin_list and len(pin_list) != len(uv_list))
+                                or (vert_indices is not None
+                                    and [loop.vert.index for loop in face.loops]
+                                    != vert_indices)):
+                            partial_faces = []
+                            break
+                        partial_faces.append((face, uv_list, pin_list))
+                    if not partial_faces:
+                        if not is_in_edit:
+                            bm.free()
+                        self.report({'WARNING'}, f"复制的 UV 岛无法对应到目标拓扑，已跳过：{obj.name}")
+                        continue
+                else:
+                    if (len(data_to_use.get('uv', [])) != loop_cnt
+                            or len(data_to_use.get('pin_uv', [])) != loop_cnt):
+                        if not is_in_edit:
+                            bm.free()
+                        self.report({'WARNING'}, f"复制的 UV 数据与目标拓扑不匹配，已跳过：{obj.name}")
+                        continue
+
                 uv_layer = bm.loops.layers.uv.active
                 if not uv_layer:
                     uv_layer = bm.loops.layers.uv.new(obj.data.uv_layers.active.name if obj.data.uv_layers.active else "UVMap")
 
-                # 如果是局部选中的 UV 块复制
-                if data_to_use.get('is_partial') and 'face_data' in data_to_use:
+                # 局部复制时只应用剪贴板记录的 UV 岛，不检查粘贴时的当前选择。
+                if is_partial:
                     partial_pasted = True
-                    face_data = data_to_use['face_data']
-                    for f_idx_str, f_info in face_data.items():
-                        f_idx = int(f_idx_str)
-                        if 0 <= f_idx < len(bm.faces):
-                            face = bm.faces[f_idx]
-                            uv_list = f_info.get('uv', [])
-                            pin_list = f_info.get('pin_uv', [])
-                            if len(face.loops) == len(uv_list):
-                                for loop_i, (loop, uv_val) in enumerate(zip(face.loops, uv_list)):
-                                    loop[uv_layer].uv = Vector(uv_val)
-                                    if loop_i < len(pin_list):
-                                        loop[uv_layer].pin_uv = pin_list[loop_i]
+                    pasted_island_count += int(data_to_use.get('island_count', 0))
+                    for face, uv_list, pin_list in partial_faces:
+                        for loop_i, (loop, uv_val) in enumerate(zip(face.loops, uv_list)):
+                            loop[uv_layer].uv = Vector(uv_val)
+                            if loop_i < len(pin_list):
+                                loop[uv_layer].pin_uv = pin_list[loop_i]
                 else:
                     # 全层复制粘贴
                     loops = [loop for face in bm.faces for loop in face.loops]
@@ -905,8 +1027,13 @@ class UV_OT_PasteToActiveLayer(Operator):
                     area.tag_redraw()
 
             if partial_pasted:
-                self.report({'INFO'}, f"成功粘贴选中 UV 块到 {processed} 个物体的当前UV层")
-                set_uv_status(context, f"已粘贴选中 UV 到 {processed} 个物体")
+                message = (
+                    f"已按复制时记录的 {pasted_island_count} 个 UV 岛粘贴到 {processed} 个物体"
+                    if pasted_island_count else
+                    f"已按复制时记录的局部 UV 数据粘贴到 {processed} 个物体"
+                )
+                self.report({'INFO'}, message)
+                set_uv_status(context, message)
             else:
                 self.report({'INFO'}, f"成功粘贴到 {processed} 个物体的当前UV层")
                 set_uv_status(context, f"已粘贴 UV 到 {processed} 个物体")
