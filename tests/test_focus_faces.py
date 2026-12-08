@@ -2,6 +2,7 @@
 
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import bmesh
 import bpy
@@ -143,6 +144,14 @@ try:
         assert bpy.ops.mesh.hide() == {'FINISHED'}
         assert bpy.ops.view3d.uvmm_restore_hidden_level() == {'FINISHED'}
         assert {face.index for face in faces(obj) if face.hide} == {0, 1}
+
+        set_visible_selection(lambda index: index < 18)
+        assert bpy.ops.view3d.uvmm_hide_unselected() == {'FINISHED'}
+        with patch.object(focus_tools, '_tracked_rows', side_effect=AssertionError('Alt+H scanned layer records')):
+            assert bpy.ops.mesh.reveal(select=False) == {'FINISHED'}
+            bpy.context.view_layer.update()
+            assert not bpy.context.scene.uvmm_focus_face_stack.levels
+        assert all(not face.hide for face in faces(obj))
 finally:
     focus_tools._BULK_FACE_THRESHOLD = threshold
 focus_tools.unregister()

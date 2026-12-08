@@ -802,26 +802,44 @@ def _clear_focus_stack_when_all_revealed(scene, depsgraph):
 def _hidden_face_vertices(obj, index, mesh_faces):
     if obj is None or obj.type != 'MESH':
         return None
-    faces = mesh_faces.get(obj)
+    faces = mesh_faces[obj]
     if faces is None:
-        faces = _tracked_bmesh(obj).faces if obj.mode == 'EDIT' else obj.data.polygons
-        mesh_faces[obj] = faces
+        return None
     if not 0 <= index < len(faces) or not faces[index].hide:
         return None
     face = faces[index]
     return tuple(vertex.index for vertex in face.verts) if obj.mode == 'EDIT' else tuple(face.vertices)
 
 
+def _has_hidden_faces(obj, mesh_faces):
+    if obj is None or obj.type != 'MESH':
+        return False
+    if obj not in mesh_faces:
+        # Alt+H clears all face flags. Check once per mesh before walking any
+        # saved layer records, including layers created by previous versions.
+        if obj.mode == 'EDIT':
+            bm = bmesh.from_edit_mesh(obj.data)
+            faces = _tracked_bmesh(obj).faces if any(face.hide for face in bm.faces) else None
+        else:
+            flags = np.empty(len(obj.data.polygons), dtype=np.bool_)
+            obj.data.polygons.foreach_get('hide', flags)
+            faces = obj.data.polygons if np.any(flags) else None
+        mesh_faces[obj] = faces
+    return mesh_faces[obj] is not None
+
+
 def _face_level_has_hidden_faces(level, mesh_faces):
     for entry in level.hidden_meshes:
         obj = entry.object
-        if obj is None:
+        if not _has_hidden_faces(obj, mesh_faces):
             continue
         for index, vertices in _tracked_rows(entry):
             current = _hidden_face_vertices(obj, index, mesh_faces)
             if current is not None and current == tuple(vertices):
                 return True
     for entry in level.hidden_faces:
+        if not _has_hidden_faces(entry.object, mesh_faces):
+            continue
         vertices = _hidden_face_vertices(entry.object, entry.face_index, mesh_faces)
         if vertices is not None and ','.join(map(str, vertices)) == entry.vertices:
             return True

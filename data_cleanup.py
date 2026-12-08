@@ -723,8 +723,15 @@ class UVMM_OT_CleanDuplicateMaterials(Operator):
         default=False,
     )
 
+    clean_object_suffixes: BoolProperty(
+        name='清理模型名称后缀',
+        description='清理当前场景网格物体名称末尾的 .001 等后缀；同名冲突时跳过',
+        default=False,
+    )
+
     def draw(self, context):
         self.layout.prop(self, 'remove_unused', text='清理未使用材质')
+        self.layout.prop(self, 'clean_object_suffixes')
 
     def execute(self, context):
         materials = bpy.data.materials
@@ -738,11 +745,30 @@ class UVMM_OT_CleanDuplicateMaterials(Operator):
             before = len(materials)
             M_Cleaner.remove_unused_materials(materials=materials)
             removed_unused = before - len(materials)
+        renamed_objects = skipped_objects = 0
+        if self.clean_object_suffixes:
+            suffix = re.compile(r'^(.+)\.[0-9]{3,}$')
+            for obj in sorted(context.scene.objects, key=lambda item: item.name):
+                if obj.type != 'MESH':
+                    continue
+                match = suffix.fullmatch(obj.name)
+                if match is None:
+                    continue
+                name = match.group(1)
+                if not obj.is_editable or bpy.data.objects.get(name) is not None:
+                    skipped_objects += 1
+                    continue
+                obj.name = name
+                renamed_objects += 1
+        object_summary = (
+            f'，清理模型名称 {renamed_objects} 个，跳过冲突或只读物体 {skipped_objects} 个'
+            if self.clean_object_suffixes else ''
+        )
         self.report(
             {'INFO'},
             f'清理材质完成：移除 {removed_slots} 个重复槽、{removed_duplicates} 个重复副本，'
             f'去掉数字后缀 {restored_names} 个，'
-            f'清理未使用材质 {removed_unused} 个',
+            f'清理未使用材质 {removed_unused} 个{object_summary}',
         )
         return {'FINISHED'}
 
