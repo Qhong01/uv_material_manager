@@ -749,15 +749,27 @@ class UVMM_OT_CleanDuplicateMaterials(Operator):
         name_conflicts = []
         if self.clean_object_suffixes:
             orphan_references = None
-            suffix = re.compile(r'^(.+)\.[0-9]{3,}$')
+            suffix = re.compile(r'(?:\.[0-9]{3,})+$')
             for obj in sorted(context.scene.objects, key=lambda item: item.name):
                 if obj.type != 'MESH':
                     continue
-                match = suffix.fullmatch(obj.name)
+                match = suffix.search(obj.name)
                 if match is None:
                     continue
-                name = match.group(1)
-                blocker = bpy.data.objects.get(name)
+                original_name = obj.name
+                name = original_name[:match.start()]
+                if not name:
+                    continue
+                # Ask Blender to resolve its actual ID namespace first.
+                # Name-only lookup also finds linked IDs from other libraries,
+                # which can legally share a name with a local object.
+                if obj.is_editable:
+                    obj.name = name
+                    if obj.name == name:
+                        renamed_objects += 1
+                        continue
+                    obj.name = original_name
+                blocker = bpy.data.objects.get((name, None))
                 if (obj.is_editable and blocker is not None and blocker.library is None
                         and blocker.is_editable and blocker.users == 0
                         and not blocker.use_fake_user and not blocker.users_collection):
@@ -777,7 +789,11 @@ class UVMM_OT_CleanDuplicateMaterials(Operator):
                         name_conflicts.append(f'{obj.name}（{reason}）')
                     continue
                 obj.name = name
-                renamed_objects += 1
+                if obj.name == name:
+                    renamed_objects += 1
+                else:
+                    obj.name = original_name
+                    skipped_objects += 1
         object_summary = (
             f'，清理模型名称 {renamed_objects} 个，释放无引用旧物体 {removed_name_blockers} 个，'
             f'跳过冲突或只读物体 {skipped_objects} 个'

@@ -1,8 +1,35 @@
 """Regression tests for duplicate and unused material cleanup."""
 
 import uuid
+from contextlib import nullcontext
+from pathlib import Path
 
 import bpy
+
+
+def test_model_suffix_uses_actual_namespace_and_cleans_repeated_suffixes(ctx):
+    ctx.reset_scene()
+    prefix = f'UVMM_Namespace_{uuid.uuid4().hex[:8]}'
+    source = bpy.data.objects.new(prefix + '_Linked', bpy.data.meshes.new(prefix + '_Source'))
+    with nullcontext(Path(__file__).resolve().parent) as folder:
+        filepath = str(folder / f'{prefix}.blend')
+        bpy.data.libraries.write(filepath, {source})
+        bpy.data.objects.remove(source)
+        with bpy.data.libraries.load(filepath, link=True) as (available, imported):
+            imported.objects = [prefix + '_Linked']
+        linked = imported.objects[0]
+        local = ctx.add_cube(name=prefix + '_Linked.001')
+        repeated = ctx.add_cube(name=prefix + '_LOD1.001.002')
+        try:
+            assert bpy.data.objects.get(prefix + '_Linked').library is not None
+            assert bpy.ops.uvmm.clean_duplicate_materials(clean_object_suffixes=True) == {'FINISHED'}
+            assert local.name == prefix + '_Linked'
+            assert repeated.name == prefix + '_LOD1'
+            assert linked.name == prefix + '_Linked'
+            assert linked.library is not None
+        finally:
+            bpy.data.objects.remove(linked, do_unlink=True)
+            Path(filepath).unlink(missing_ok=True)
 
 
 def test_model_suffix_releases_only_unreferenced_object_names(ctx):
