@@ -725,7 +725,7 @@ class UVMM_OT_CleanDuplicateMaterials(Operator):
 
     clean_object_suffixes: BoolProperty(
         name='清理模型名称后缀',
-        description='清理当前场景网格物体名称末尾的 .001 等后缀；同名冲突时跳过',
+        description='清理当前场景网格物体名称末尾的 .001 等后缀，释放无引用旧物体占用的原名；仍在使用的同名物体会跳过',
         default=False,
     )
 
@@ -745,8 +745,10 @@ class UVMM_OT_CleanDuplicateMaterials(Operator):
             before = len(materials)
             M_Cleaner.remove_unused_materials(materials=materials)
             removed_unused = before - len(materials)
-        renamed_objects = skipped_objects = 0
+        renamed_objects = skipped_objects = removed_name_blockers = 0
+        name_conflicts = []
         if self.clean_object_suffixes:
+            orphan_references = None
             suffix = re.compile(r'^(.+)\.[0-9]{3,}$')
             for obj in sorted(context.scene.objects, key=lambda item: item.name):
                 if obj.type != 'MESH':
@@ -755,15 +757,34 @@ class UVMM_OT_CleanDuplicateMaterials(Operator):
                 if match is None:
                     continue
                 name = match.group(1)
-                if not obj.is_editable or bpy.data.objects.get(name) is not None:
+                blocker = bpy.data.objects.get(name)
+                if (obj.is_editable and blocker is not None and blocker.library is None
+                        and blocker.is_editable and blocker.users == 0
+                        and not blocker.use_fake_user and not blocker.users_collection):
+                    if orphan_references is None:
+                        # Constraint targets can have users == 0 while another
+                        # ID still references them. Check actual incoming links.
+                        candidates = {item for item in bpy.data.objects if item.users == 0}
+                        orphan_references = bpy.data.user_map(subset=candidates)
+                    if not orphan_references.get(blocker):
+                        bpy.data.objects.remove(blocker, do_unlink=False)
+                        blocker = None
+                        removed_name_blockers += 1
+                if not obj.is_editable or blocker is not None:
                     skipped_objects += 1
+                    if len(name_conflicts) < 3:
+                        reason = f'原名 {name} 仍被占用' if blocker is not None else '物体只读'
+                        name_conflicts.append(f'{obj.name}（{reason}）')
                     continue
                 obj.name = name
                 renamed_objects += 1
         object_summary = (
-            f'，清理模型名称 {renamed_objects} 个，跳过冲突或只读物体 {skipped_objects} 个'
+            f'，清理模型名称 {renamed_objects} 个，释放无引用旧物体 {removed_name_blockers} 个，'
+            f'跳过冲突或只读物体 {skipped_objects} 个'
             if self.clean_object_suffixes else ''
         )
+        if name_conflicts:
+            object_summary += '：' + '；'.join(name_conflicts)
         self.report(
             {'INFO'},
             f'清理材质完成：移除 {removed_slots} 个重复槽、{removed_duplicates} 个重复副本，'

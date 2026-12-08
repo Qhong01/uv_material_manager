@@ -5,6 +5,46 @@ import uuid
 import bpy
 
 
+def test_model_suffix_releases_only_unreferenced_object_names(ctx):
+    ctx.reset_scene()
+    prefix = f'UVMM_Stale_{uuid.uuid4().hex[:8]}'
+    mesh = bpy.data.meshes.new(prefix + '_Geometry')
+    stale = bpy.data.objects.new(prefix + '_LOD1', mesh)
+    imported = ctx.add_cube(name=prefix + '_LOD1.001')
+    fake = bpy.data.objects.new(prefix + '_Kept', None)
+    fake.use_fake_user = True
+    kept_import = ctx.add_cube(name=prefix + '_Kept.001')
+    referenced = bpy.data.objects.new(prefix + '_Target', None)
+    constrained = ctx.add_cube(name=prefix + '_Target.001')
+    constraint = constrained.constraints.new('COPY_LOCATION')
+    constraint.target = referenced
+    other_scene = bpy.data.scenes.new(prefix + '_Other')
+    elsewhere = bpy.data.objects.new(prefix + '_Elsewhere', None)
+    other_scene.collection.objects.link(elsewhere)
+    duplicate = ctx.add_cube(name=prefix + '_Elsewhere.001')
+    stale_name = stale.name
+    try:
+        assert stale.users == 0
+        assert constrained in bpy.data.user_map(subset={referenced})[referenced]
+        assert bpy.ops.uvmm.clean_duplicate_materials() == {'FINISHED'}
+        assert bpy.data.objects.get(stale_name) == stale
+        assert bpy.ops.uvmm.clean_duplicate_materials(clean_object_suffixes=True) == {'FINISHED'}
+        assert imported.name == stale_name
+        assert bpy.data.objects.get(stale_name) == imported
+        assert bpy.data.meshes.get(mesh.name) == mesh
+        assert kept_import.name == prefix + '_Kept.001'
+        assert bpy.data.objects.get(prefix + '_Kept') == fake
+        assert constrained.name == prefix + '_Target.001'
+        assert constraint.target == referenced
+        assert duplicate.name == prefix + '_Elsewhere.001'
+        assert bpy.data.objects.get(prefix + '_Elsewhere') == elsewhere
+    finally:
+        constraint.target = None
+        for obj in (fake, referenced, elsewhere):
+            bpy.data.objects.remove(obj, do_unlink=True)
+        bpy.data.scenes.remove(other_scene)
+
+
 def test_clean_model_suffix_is_optional_and_preserves_conflicts(ctx):
     ctx.reset_scene()
     prefix = f'UVMM_Names_{uuid.uuid4().hex[:8]}'
