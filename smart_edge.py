@@ -1,8 +1,11 @@
 """Selection-aware Smart Edge actions for Edit Mode meshes."""
 
+import json
+
 import bpy
 import bmesh
-from bpy.types import Menu, Operator
+from bpy.props import PointerProperty, StringProperty
+from bpy.types import Menu, Operator, PropertyGroup
 
 
 def _is_closed_edge_loop(edges):
@@ -29,64 +32,99 @@ def _is_closed_edge_loop(edges):
     return visited == edge_set
 
 
+def _region_boundary(faces):
+    return {
+        edge for face in faces for edge in face.edges
+        if len(edge.link_faces) == 1 or any(neighbor not in faces for neighbor in edge.link_faces)
+    }
+
+
+def _enclosed_faces(edges):
+    ring = set(edges)
+    if any(not edge.is_manifold and not edge.is_boundary for edge in ring):
+        return set()
+    candidates = []
+    visited = set()
+    for edge in ring:
+        for seed in edge.link_faces:
+            if seed.hide or seed in visited:
+                continue
+            region = {seed}
+            pending = [seed]
+            while pending:
+                face = pending.pop()
+                for neighbor_edge in face.edges:
+                    if neighbor_edge in ring:
+                        continue
+                    for neighbor in neighbor_edge.link_faces:
+                        if not neighbor.hide and neighbor not in region:
+                            region.add(neighbor)
+                            pending.append(neighbor)
+            visited.update(region)
+            if _region_boundary(region) == ring and all(
+                sum(face in region for face in edge.link_faces) == 1 for edge in ring
+            ):
+                candidates.append(region)
+    return min(candidates, key=lambda region: (len(region), min(f.index for f in region)),
+               default=set())
+
+
+def _select_components(context, bm, mode, components):
+    context.tool_settings.mesh_select_mode = tuple(mode == kind for kind in ('VERT', 'EDGE', 'FACE'))
+    bm.select_history.clear()
+    for sequence in (bm.faces, bm.edges, bm.verts):
+        for element in sequence:
+            if element.select:
+                element.select_set(False)
+    for element in components:
+        element.select_set(True)
+    bm.select_flush_mode()
+    bmesh.update_edit_mesh(context.edit_object.data, loop_triangles=False, destructive=False)
+
+
+class UM_PG_SmartEdgeSelection(PropertyGroup):
+    region: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+
 def _is_face_diagonal(edge):
     return edge.is_manifold and all(not face.hide for face in edge.link_faces)
 
 
-def _connect_selected_verts_to_active(bm, selected_verts):
-    active_vert = bm.select_history.active
-    if (
-        not isinstance(active_vert, bmesh.types.BMVert)
-        or not active_vert.select
-        or active_vert.hide
-    ):
-        active_vert = next(
-            (
-                element
-                for element in reversed(list(bm.select_history))
-                if isinstance(element, bmesh.types.BMVert)
-                and element.select
-                and not element.hide
-            ),
-            None,
-        )
-    if active_vert is None:
-        return [], "请最后激活要连接到的目标顶点"
+def _connect_selected_vertex_path(bm, selected_verts):
+    if len(selected_verts) == 2:
+        path = selected_verts
+    else:
+        selected = set(selected_verts)
+        path = [vert for vert in bm.select_history if vert in selected]
+        if len(path) != len(selected):
+            return [], "请按连接顺序逐个点选顶点，框选没有逐点顺序"
 
-    sources = [vert for vert in selected_verts if vert is not active_vert]
-    if not sources:
-        return [], "请至少选择两个顶点，并最后激活目标顶点"
-
+    pairs = list(zip(path, path[1:]))
     bm.verts.index_update()
-    active_index = active_vert.index
-    source_indices = [vert.index for vert in sources]
-
-    # Preflight on a copy so an unsupported pair cannot leave half the fan
-    # connected in the user's edit mesh.
     staged_bm = bm.copy()
-    staged_bm.verts.ensure_lookup_table()
     try:
-        for source_index in source_indices:
-            staged_bm.verts.ensure_lookup_table()
-            source = staged_bm.verts[source_index]
-            target = staged_bm.verts[active_index]
+        staged_bm.verts.ensure_lookup_table()
+        staged_pairs = [
+            (staged_bm.verts[source.index], staged_bm.verts[target.index])
+            for source, target in pairs
+        ]
+        for source, target in staged_pairs:
             if staged_bm.edges.get((source, target)):
                 continue
-            bmesh.ops.connect_vert_pair(staged_bm, verts=[source, target])
+            result = bmesh.ops.connect_vert_pair(staged_bm, verts=[source, target])
+            if not result.get("edges"):
+                return [], "路径中有两点无法沿网格面连接"
     except (RuntimeError, ValueError):
-        return [], "所选顶点之间无法沿网格面连接"
+        return [], "路径中有两点无法沿网格面连接"
     finally:
         staged_bm.free()
 
     new_edges = []
-    for source in sources:
-        if bm.edges.get((source, active_vert)):
+    for source, target in pairs:
+        if bm.edges.get((source, target)):
             continue
-        result = bmesh.ops.connect_vert_pair(bm, verts=[source, active_vert])
+        result = bmesh.ops.connect_vert_pair(bm, verts=[source, target])
         new_edges.extend(edge for edge in result.get("edges", ()) if edge.is_valid)
-
-    if not new_edges:
-        return [], "所选顶点已连接到目标顶点"
     return new_edges, None
 
 
@@ -126,14 +164,56 @@ class MESH_OT_uvmm_smart_edge(Operator):
         if not selected_edges and not selected_faces and len(selected_verts) <= 1:
             return self._start_native_knife()
 
-        # Connect every selected vertex to the last active selected vertex.
+        state = context.scene.um_smart_edge_selection
+        vertex_only = vert_mode and not edge_mode and not face_mode
+        edge_only = edge_mode and not vert_mode and not face_mode
+        if face_mode and selected_faces:
+            bm.faces.index_update()
+            if state.region:
+                mesh_name, face_indices, origin = json.loads(state.region)
+                if (mesh_name == obj.data.name_full
+                        and face_indices == sorted(face.index for face in selected_faces)):
+                    boundary = _region_boundary(set(selected_faces))
+                    if _is_closed_edge_loop(boundary):
+                        components = ({vert for edge in boundary for vert in edge.verts}
+                                      if origin == 'VERT' else boundary)
+                        _select_components(context, bm, origin, components)
+                        state.region = ""
+                        return {'FINISHED'}
+            state.region = ""
+            return bpy.ops.mesh.region_to_loop()
+
+        if vertex_only or edge_only:
+            ring = selected_edges
+            if vertex_only:
+                vertices = set(selected_verts)
+                ring = {edge for vert in vertices for edge in vert.link_edges
+                        if not edge.hide and all(v in vertices for v in edge.verts)}
+                if not _is_closed_edge_loop(ring) and selected_faces:
+                    # Thin patches can have internal edges joining boundary vertices.
+                    # Their selected faces distinguish those edges from the perimeter.
+                    ring = _region_boundary(set(selected_faces))
+                if {vert for edge in ring for vert in edge.verts} != vertices:
+                    ring = ()
+            if _is_closed_edge_loop(ring):
+                bm.faces.index_update()
+                region = _enclosed_faces(ring)
+                if not region:
+                    self.report({'INFO'}, "此闭环无法围出独立的面区域")
+                    return {'CANCELLED'}
+                _select_components(context, bm, 'FACE', region)
+                state.region = json.dumps((obj.data.name_full, sorted(face.index for face in region),
+                                           'VERT' if vertex_only else 'EDGE'))
+                return {'FINISHED'}
+
+        state.region = ""
         if vert_mode and not edge_mode and not face_mode:
-            new_edges, error = _connect_selected_verts_to_active(bm, selected_verts)
+            new_edges, error = _connect_selected_vertex_path(bm, selected_verts)
             if error:
                 self.report({'WARNING'}, error)
                 return {'CANCELLED'}
             if not new_edges:
-                self.report({'INFO'}, "所选顶点已连接到目标顶点")
+                self.report({'INFO'}, "所选路径上的顶点已经连接")
                 return {'CANCELLED'}
             for edge in new_edges:
                 edge.select_set(True)
@@ -163,9 +243,6 @@ class MESH_OT_uvmm_smart_edge(Operator):
 
             if selected_faces:
                 return bpy.ops.mesh.region_to_loop()
-
-            if _is_closed_edge_loop(selected_edges):
-                return bpy.ops.mesh.loop_to_region(select_bigger=False)
 
         self.report(
             {'INFO'},
@@ -254,6 +331,7 @@ class VIEW3D_MT_uvmm_smart_edge_actions(Menu):
 
 
 CLASSES = (
+    UM_PG_SmartEdgeSelection,
     MESH_OT_uvmm_smart_edge,
     MESH_OT_uvmm_smart_edge_shortcut,
     MESH_OT_uvmm_toggle_sharp,
@@ -269,6 +347,7 @@ def register():
         except ValueError:
             bpy.utils.unregister_class(cls)
             bpy.utils.register_class(cls)
+    bpy.types.Scene.um_smart_edge_selection = PointerProperty(type=UM_PG_SmartEdgeSelection)
     keyconfig = bpy.context.window_manager.keyconfigs.addon
     if keyconfig is not None:
         keymap = keyconfig.keymaps.new(name='Mesh', space_type='EMPTY')
@@ -286,6 +365,8 @@ def unregister():
             for item in list(keymap.keymap_items):
                 if item.idname == MESH_OT_uvmm_toggle_sharp.bl_idname:
                     keymap.keymap_items.remove(item)
+    if hasattr(bpy.types.Scene, "um_smart_edge_selection"):
+        del bpy.types.Scene.um_smart_edge_selection
     for cls in reversed(CLASSES):
         try:
             bpy.utils.unregister_class(cls)

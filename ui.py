@@ -166,6 +166,10 @@ class VIEW3D_PT_UltimateManager(Panel):
         alpha_row = layout.row(align=True)
         alpha_row.operator("uvmm.generate_alpha", text="生成 Alpha", icon='IMAGE_DATA')
         alpha_row.popover(panel="VIEW3D_PT_UVMMAlphaSettings", text="", icon='PREFERENCES')
+        addon = context.preferences.addons.get(__package__)
+        if addon is not None:
+            alpha_row.prop(addon.preferences, "auto_link_textures", toggle=True)
+            alpha_row.popover(panel="VIEW3D_PT_UVMMTextureAutoLinkSettings", text="", icon='PREFERENCES')
 
         # 1. 动态自定义分屏工具栏 (第三排：只放分屏功能按键，右侧保留配置齿轮)
         from .workspace import get_editor_icon
@@ -421,7 +425,30 @@ class IMAGE_PT_UVManager(Panel):
     bl_category = "UV Tools"
     bl_order = 1
 
+    @classmethod
+    def poll(cls, context):
+        return bool(
+            context.area
+            and context.area.type == 'IMAGE_EDITOR'
+            and context.space_data
+            and context.space_data.mode == 'UV'
+        )
+
     def draw(self, context):
+        settings = getattr(context.scene, "um_object_mode_uv", None)
+        has_selected_uv_mesh = any(
+            obj.type == 'MESH' and obj.data.uv_layers.active
+            for obj in context.selected_objects
+        )
+        if settings is not None and (settings.enabled or has_selected_uv_mesh):
+            row = self.layout.row(align=True)
+            row.prop(
+                settings, "enabled", text="物体模式 UV 编辑",
+                toggle=True, icon='UV',
+            )
+            if settings.enabled and has_selected_uv_mesh and context.mode == 'OBJECT':
+                row = self.layout.row(align=True)
+                row.prop(settings, "select_mode", expand=True)
         VIEW3D_PT_UVLayerManager.draw(self, context)
 
 

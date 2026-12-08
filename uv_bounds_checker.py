@@ -440,12 +440,14 @@ def _grid_for_result(context, props):
             changed = restore_grid_settings(context, props)
         return changed
 
+    cols = max(1, int(props.max_pos_tx) + 1)
+    rows = max(1, int(props.max_pos_ty) + 1)
+    if (props.has_saved_state and props.grid_applied
+            and (props.applied_grid_cols, props.applied_grid_rows) == (cols, rows)):
+        return False
     space = find_space_by_pointer(context, props.target_space_ptr)
     if space is None:
         return False
-
-    cols = max(1, int(props.max_pos_tx) + 1)
-    rows = max(1, int(props.max_pos_ty) + 1)
     if not props.has_saved_state:
         changed = save_original_grid_settings(space, props) or changed
     if not props.grid_applied or (props.applied_grid_cols, props.applied_grid_rows) != (cols, rows):

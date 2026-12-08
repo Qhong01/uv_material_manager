@@ -271,9 +271,12 @@ class ModifierAutoSync:
             return
 
         if hasattr(scene, "um_auto_sync_modifiers") and not scene.um_auto_sync_modifiers:
-            state.snapshots.clear()
-            state.selection_signature = ""
-            state.warning_message = ""
+            if state.snapshots:
+                state.snapshots.clear()
+            if state.selection_signature:
+                state.selection_signature = ""
+            if state.warning_message:
+                state.warning_message = ""
             return
 
         context = bpy.context

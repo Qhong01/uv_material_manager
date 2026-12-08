@@ -95,5 +95,55 @@ with bpy.context.temp_override(area=area, region=region):
     assert bpy.ops.view3d.uvmm_hide_unselected() == {'FINISHED'}
     assert not faces(obj)[0].hide and not faces(other)[0].hide
 assert len(bpy.context.scene.uvmm_focus_face_stack.levels) == 0
+
+# Exercise the bulk restore with pre-existing native hidden faces and edges.
+bpy.ops.object.mode_set(mode='OBJECT')
+bpy.ops.object.select_all(action='DESELECT')
+bpy.ops.mesh.primitive_grid_add(x_subdivisions=12, y_subdivisions=12)
+obj = bpy.context.object
+bpy.ops.object.mode_set(mode='EDIT')
+bpy.ops.mesh.select_mode(type='FACE')
+
+
+def set_visible_selection(predicate):
+    bpy.ops.mesh.select_all(action='DESELECT')
+    for face in faces(obj):
+        if not face.hide and predicate(face.index):
+            face.select_set(True)
+    bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+
+
+def visibility():
+    bm = bmesh.from_edit_mesh(obj.data)
+    return tuple(tuple(element.hide for element in domain)
+                 for domain in (bm.verts, bm.edges, bm.faces))
+
+
+threshold = focus_tools._BULK_FACE_THRESHOLD
+focus_tools._BULK_FACE_THRESHOLD = 0
+try:
+    with bpy.context.temp_override(area=area, region=region):
+        set_visible_selection(lambda index: index == 0)
+        assert bpy.ops.mesh.hide() == {'FINISHED'}
+        original = visibility()
+        set_visible_selection(lambda index: index < 18)
+        assert bpy.ops.view3d.uvmm_hide_unselected() == {'FINISHED'}
+        first = visibility()
+        set_visible_selection(lambda index: index < 2)
+        assert bpy.ops.view3d.uvmm_hide_unselected() == {'FINISHED'}
+        set_visible_selection(lambda index: False)
+        assert bpy.ops.view3d.uvmm_restore_hidden_level() == {'FINISHED'}
+        assert visibility() == first
+        assert bpy.ops.view3d.uvmm_restore_hidden_level() == {'FINISHED'}
+        assert visibility() == original
+
+        set_visible_selection(lambda index: index < 18)
+        assert bpy.ops.view3d.uvmm_hide_unselected() == {'FINISHED'}
+        set_visible_selection(lambda index: index == 1)
+        assert bpy.ops.mesh.hide() == {'FINISHED'}
+        assert bpy.ops.view3d.uvmm_restore_hidden_level() == {'FINISHED'}
+        assert {face.index for face in faces(obj) if face.hide} == {0, 1}
+finally:
+    focus_tools._BULK_FACE_THRESHOLD = threshold
 focus_tools.unregister()
 print('FOCUS_FACE_TEST_OK')

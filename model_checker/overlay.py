@@ -4,6 +4,7 @@ import bpy
 import bmesh
 import blf
 import gpu
+import numpy as np
 import time
 from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
@@ -14,6 +15,163 @@ _FEEDBACK_DRAW_HANDLE = None
 _FEEDBACK_SHADER = None
 _DRAW_CACHE = {}
 _FEEDBACK_DURATION = 4.5
+
+
+def _surface_shader():
+    varying = gpu.types.GPUStageInterfaceInfo('uvmm_surface')
+    varying.smooth('VEC3', 'viewNormal')
+    varying.smooth('VEC2', 'checks')
+    info = gpu.types.GPUShaderCreateInfo()
+    info.vertex_in(0, 'VEC3', 'position')
+    info.vertex_in(1, 'VEC3', 'normal')
+    info.vertex_in(2, 'VEC2', 'metrics')
+    info.vertex_out(varying)
+    info.push_constant('MAT4', 'projection')
+    info.push_constant('MAT3', 'normalMatrix')
+    info.typedef_source('''struct UVMMStyle {
+        vec4 fronts; vec4 backs; vec4 heatBase; vec4 heatMax; vec4 heat;
+    };''')
+    info.uniform_buf(0, 'UVMMStyle', 'style')
+    info.fragment_out(0, 'VEC4', 'color')
+    info.vertex_source('''void main() {
+        gl_Position = projection * vec4(position, 1.0);
+        gl_Position.z -= 0.000001 * gl_Position.w;
+        viewNormal = normalMatrix * normal;
+        checks = metrics;
+    }''')
+    info.fragment_source('''void main() {
+        vec4 diagnostic = vec4(0.0);
+        if (style.heat.z > 0.5) {
+            float amount = clamp((checks.x - style.heat.x) / max(1e-6, 1.0 - style.heat.x), 0.0, 1.0);
+            float heat = pow(amount, 1.0 / style.heat.y) * 4.0;
+            if (heat < 1.0) diagnostic.rgb = mix(style.heatBase.rgb, vec3(0.0, .82, 1.0), heat);
+            else if (heat < 2.0) diagnostic.rgb = mix(vec3(0.0, .82, 1.0), vec3(.12, 1.0, .08), heat - 1.0);
+            else if (heat < 3.0) diagnostic.rgb = mix(vec3(.12, 1.0, .08), vec3(1.0, .92, 0.0), heat - 2.0);
+            else diagnostic.rgb = mix(vec3(1.0, .92, 0.0), style.heatMax.rgb, heat - 3.0);
+            diagnostic.a = mix(style.heatBase.a, style.heatMax.a, heat / 4.0);
+        }
+        if (style.heat.w > 0.5) {
+            if (checks.y >= .5) diagnostic = style.backs;
+            else if (style.heat.z < .5) diagnostic = style.fronts;
+        }
+        if (diagnostic.a < 1e-6) discard;
+        vec3 n = normalize(viewNormal);
+        if (!gl_FrontFacing) n = -n;
+        float light = .40 + .60 * max(0.0, dot(n, normalize(vec3(-.35, .5, 1.0))));
+        color = vec4(diagnostic.rgb * light, diagnostic.a);
+    }''')
+    return gpu.shader.create_from_info(info)
+
+
+def _surface_batch(obj, depsgraph, cached_indices):
+    from . import native_preview
+
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.data
+    temporary = mesh.is_editmode
+    if temporary:
+        mesh = evaluated.to_mesh()
+        if mesh is None:
+            return None, None
+    try:
+        count = len(mesh.loops)
+        if not count:
+            return None, None
+        bulk = native_preview._bulk
+        corners = bulk(mesh.loops, 'vertex_index', count, np.int32)
+        triangles = bulk(mesh.loop_triangles, 'loops', (len(mesh.loop_triangles), 3), np.int32)
+        if obj.mode == 'EDIT':
+            hidden = bulk(mesh.polygons, 'hide', len(mesh.polygons), np.bool_)
+            if np.any(hidden):
+                faces = bulk(mesh.loop_triangles, 'polygon_index', len(triangles), np.int32)
+                triangles = triangles[~hidden[faces]]
+        if not len(triangles):
+            return None, None
+        coordinates = bulk(mesh.vertices, 'co', (len(mesh.vertices), 3), np.float32)
+        metrics = np.zeros((count, 2), dtype=np.float32)
+        for column, name in enumerate((native_preview.STRETCH, native_preview.FLIPPED)):
+            attr = mesh.attributes.get(name)
+            if attr is None:
+                continue
+            values = bulk(attr.data, 'value', len(attr.data), np.float32)
+            if attr.domain == 'POINT' and len(values) == len(coordinates):
+                metrics[:, column] = values[corners]
+            elif attr.domain == 'CORNER' and len(values) == count:
+                metrics[:, column] = values
+        old_triangles, indices = cached_indices or (None, None)
+        if not np.array_equal(triangles, old_triangles):
+            indices = gpu.types.GPUIndexBuf(type='TRIS', seq=triangles)
+        vertex_format = gpu.types.GPUVertFormat()
+        vertex_format.attr_add(id='position', comp_type='F32', len=3, fetch_mode='FLOAT')
+        vertex_format.attr_add(id='normal', comp_type='F32', len=3, fetch_mode='FLOAT')
+        vertex_format.attr_add(id='metrics', comp_type='F32', len=2, fetch_mode='FLOAT')
+        vertices = gpu.types.GPUVertBuf(vertex_format, count)
+        vertices.attr_fill(id='position', data=coordinates[corners])
+        vertices.attr_fill(id='normal', data=bulk(mesh.corner_normals, 'vector', (count, 3), np.float32))
+        vertices.attr_fill(id='metrics', data=metrics)
+        batch = gpu.types.GPUBatch(type='TRIS', buf=vertices, elem=indices)
+        return batch, (triangles, indices)
+    finally:
+        if temporary:
+            evaluated.to_mesh_clear()
+
+
+def _draw_surface_checks(context, scene, state):
+    cache_key = (scene.as_pointer(), 'surface')
+    material = state.uv_display_mode == 'MATERIAL'
+    show_metrics = material and (state.uv_show_stretch or state.uv_show_orientation)
+    if not show_metrics:
+        _DRAW_CACHE.pop(cache_key, None)
+        return
+    if context.space_data.shading.type not in {'SOLID', 'MATERIAL'}:
+        return
+    addon = context.preferences.addons.get(__package__.split('.')[0])
+    if addon is None:
+        return
+    prefs = addon.preferences
+    cached = _DRAW_CACHE.get(cache_key)
+    if cached is None:
+        cached = {'shader': _surface_shader(), 'batches': {}}
+        _DRAW_CACHE[cache_key] = cached
+    shader = cached['shader']
+    batches = cached['batches']
+    style = np.array((
+        tuple(prefs.uv_material_front_color), tuple(prefs.uv_material_back_color),
+        tuple(prefs.uv_material_base_color), tuple(prefs.uv_material_max_color),
+        (prefs.uv_stretch_threshold, prefs.uv_stretch_strength,
+         float(show_metrics and state.uv_show_stretch), float(show_metrics and state.uv_show_orientation)),
+    ), dtype=np.float32)
+    depsgraph = context.evaluated_depsgraph_get()
+    shader.bind()
+    style_buffer = gpu.types.GPUUniformBuf(style)
+    shader.uniform_block('style', style_buffer)
+    gpu.state.depth_test_set('LESS_EQUAL')
+    gpu.state.depth_mask_set(False)
+    gpu.state.blend_set('ALPHA')
+    try:
+        for obj in context.visible_objects:
+            if obj.type != 'MESH' or not obj.visible_get(view_layer=context.view_layer, viewport=context.space_data):
+                continue
+            active_uv = obj.data.uv_layers.active
+            if active_uv is None:
+                continue
+            key = obj.session_uid
+            signature = (obj.data.session_uid, obj.mode, active_uv.name)
+            entry = batches.get(key)
+            if entry is None or entry[0] != signature or entry[3]:
+                buffers = entry[2] if entry is not None and entry[0] == signature else None
+                batch, buffers = _surface_batch(obj, depsgraph, buffers)
+                entry = signature, batch, buffers, False
+                batches[key] = entry
+            if entry[1] is not None:
+                world = obj.matrix_world
+                shader.uniform_float('projection', context.region_data.perspective_matrix @ world)
+                shader.uniform_float('normalMatrix', (context.region_data.view_matrix @ world).to_3x3().inverted_safe().transposed())
+                entry[1].draw(shader)
+    finally:
+        gpu.state.depth_mask_set(True)
+        gpu.state.depth_test_set('NONE')
+        gpu.state.blend_set('NONE')
 
 
 def _active_uv_layer(obj, bm):
@@ -86,17 +244,22 @@ def _collect_boundary_edges(obj, lines):
 
 def _draw_overlay():
     context = bpy.context
+    scene = getattr(context, "scene", None)
     # The handler is registered on SpaceView3D/WINDOW; draw callbacks may expose
-    # no active area through bpy.context, so do not discard a valid 3D draw here.
-    if context.scene is None or context.region_data is None:
+    # restricted context data while scripts are reloaded. Only access scene
+    # collections once Blender exposes a fully usable scene again.
+    if (scene is None or not hasattr(scene, "objects")
+            or not hasattr(scene, "model_checker_state")
+            or context.region_data is None):
         return
-    state = context.scene.model_checker_state
-    scene_key = context.scene.as_pointer()
+    state = scene.model_checker_state
+    scene_key = scene.as_pointer()
+    _draw_surface_checks(context, scene, state)
     if not state.overlay_active or not state.uv_show_boundaries:
         _DRAW_CACHE.pop(scene_key, None)
         return
     objects = tuple(
-        obj for obj in context.scene.objects
+        obj for obj in scene.objects
         if obj.type == 'MESH' and obj.visible_get(view_layer=context.view_layer)
     )
     signature = _overlay_signature(context.mode, objects, state)
@@ -267,38 +430,74 @@ def _invalidate_overlay_cache(scene, depsgraph):
     state = scene.model_checker_state
     if not state.overlay_active:
         return
-    if state.refresh_in_progress:
-        return
     changed_meshes = set()
+    changed_objects = []
     transformed_objects = {}
+    visibility_event = False
     for update in depsgraph.updates:
         updated_id = update.id.original or update.id
-        if isinstance(updated_id, bpy.types.Mesh):
-            if update.is_updated_geometry:
+        if isinstance(updated_id, (bpy.types.Scene, bpy.types.Collection)):
+            visibility_event = True
+        elif isinstance(updated_id, bpy.types.Mesh):
+            if update.is_updated_geometry and updated_id.users:
                 changed_meshes.add(updated_id)
         elif isinstance(updated_id, bpy.types.Object) and updated_id.type == 'MESH':
             if update.is_updated_geometry:
                 changed_meshes.add(updated_id.data)
+                if state.uv_show_checker:
+                    changed_objects.append(updated_id)
             if update.is_updated_transform:
                 transformed_objects.setdefault(updated_id.data, []).append(updated_id)
-    if not changed_meshes and not transformed_objects:
+    if not changed_meshes and not transformed_objects and not visibility_event:
         return
 
+    surface = _DRAW_CACHE.get((scene.as_pointer(), 'surface'))
+    if surface is not None and (changed_meshes or visibility_event):
+        changed_ids = {mesh.session_uid for mesh in changed_meshes}
+        batches = surface['batches']
+        scene_ids = {obj.session_uid for obj in scene.objects} if visibility_event else None
+        for key, entry in tuple(batches.items()):
+            if scene_ids is not None and key not in scene_ids:
+                del batches[key]
+            elif entry[0][0] in changed_ids and not entry[3]:
+                batches[key] = entry[0], entry[1], entry[2], True
+    if state.refresh_in_progress:
+        return
     state.overlay_cache_dirty = True
-    if not (state.uv_show_stretch or state.uv_show_checker or state.uv_show_orientation):
+    from . import diagnostic
+    if (state.uv_show_checker and not state.uv_display_full_refresh
+            and bpy.context.scene == scene and bpy.context.view_layer is not None):
+        from . import checker_texture
+        candidates = (diagnostic.visible_meshes(scene, bpy.context.view_layer)
+                      if visibility_event else changed_objects)
+        if any(checker_texture.needs_preview(obj) for obj in candidates):
+            diagnostic.mark_full_refresh(state)
+            diagnostic.start_refresh_timer()
+    if not (state.uv_show_stretch or state.uv_show_orientation):
         return
 
-    from . import diagnostic
     addon = bpy.context.preferences.addons.get(__package__.split('.')[0])
     native_display = addon is not None and addon.preferences.uv_display_mode == 'MATERIAL'
     needs_refresh = False
+    if visibility_event and not state.uv_display_full_refresh and bpy.context.scene == scene:
+        for obj in diagnostic.visible_meshes(scene, bpy.context.view_layer):
+            if obj.data.uv_layers.active is None or obj.data in changed_meshes:
+                continue
+            if native_display:
+                entry = diagnostic._find_mesh_state(state, obj.data)
+                preview_missing = entry is None or not entry.native_signature
+            else:
+                preview_missing = not diagnostic.mesh_has_diagnostic(obj.data)
+            if preview_missing:
+                needs_refresh = diagnostic.mark_mesh_dirty(state, obj.data, force=True) or needs_refresh
+
     for mesh in changed_meshes:
         needs_refresh = diagnostic.mark_mesh_dirty(
             state,
             mesh,
             # Native input comparison is deferred to its refresh timer, so
             # depsgraph notifications during an edit remain inexpensive.
-            force=native_display or state.uv_show_checker,
+            force=native_display,
             transform_only=False,
         ) or needs_refresh
     for mesh, objects in transformed_objects.items():

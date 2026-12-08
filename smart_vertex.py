@@ -8,7 +8,8 @@ from bpy.types import Operator
 
 def _active_selected_vertex(bm):
     active = bm.select_history.active
-    if isinstance(active, bmesh.types.BMVert) and active.is_valid and active.select:
+    if (isinstance(active, bmesh.types.BMVert) and active.is_valid
+            and active.select and not active.hide):
         return active
     return None
 
@@ -52,11 +53,11 @@ class MESH_OT_uvmm_smart_vertex(Operator):
         bm.edges.ensure_lookup_table()
         selected = [vert for vert in bm.verts if vert.select and not vert.hide]
         active = _active_selected_vertex(bm)
-        if len(selected) < 2 or active is None:
-            self.report({'WARNING'}, "请至少选择两个顶点，并最后点选目标顶点")
+        if len(selected) < 2:
+            self.report({'WARNING'}, "请至少选择两个顶点")
             return {'CANCELLED'}
 
-        merge_type = 'LAST' if self.merge_position == 'LAST' else 'CENTER'
+        merge_type = 'LAST' if self.merge_position == 'LAST' and active is not None else 'CENTER'
         result = bpy.ops.mesh.merge(type=merge_type, uvs=self.affect_uv)
         if 'FINISHED' not in result:
             self.report({'WARNING'}, "顶点合并未执行")

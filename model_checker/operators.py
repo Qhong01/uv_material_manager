@@ -611,7 +611,7 @@ class MC_OT_toggle_uv_overlay(bpy.types.Operator):
         items=(
             ('uv_show_stretch', "UV 拉伸", "切换 UV 拉伸热力图"),
             ('uv_show_boundaries', "UV 分界边", "切换 UV 分界边"),
-            ('uv_show_checker', "棋盘格", "切换 UV 棋盘格"),
+            ('uv_show_checker', "棋盘格", "使用已有可编辑材质在实体视图显示 UV 棋盘格"),
             ('uv_show_orientation', "UV 正反", "切换 UV 正反显示"),
         ),
     )

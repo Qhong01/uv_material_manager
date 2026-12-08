@@ -36,6 +36,10 @@ if "modeling_tools" in locals():
     importlib.reload(workspace)
     importlib.reload(utils)
     importlib.reload(uv_manager)
+    if "object_mode_uv" in locals():
+        importlib.reload(object_mode_uv)
+    else:
+        from . import object_mode_uv
     importlib.reload(material_manager)
     importlib.reload(modifier_manager)
     if "edge_rail_rotate" in locals():
@@ -90,10 +94,15 @@ if "modeling_tools" in locals():
         importlib.reload(alpha_generator)
     else:
         from . import alpha_generator
+    if "texture_auto_link" in locals():
+        importlib.reload(texture_auto_link)
+    else:
+        from . import texture_auto_link
 else:
     from . import workspace
     from . import utils
     from . import uv_manager
+    from . import object_mode_uv
     from . import material_manager
     from . import modifier_manager
     from . import edge_rail_rotate
@@ -110,12 +119,21 @@ else:
     from . import shading_manager
     from . import modeling_tools
     from . import alpha_generator
+    from . import texture_auto_link
 
 from .material_manager import MaterialTemplateManager
 
 # 插件首选项面板
 class UVMM_AddonPreferences(AddonPreferences):
     bl_idname = __package__
+
+    auto_link_textures: BoolProperty(
+        name="贴图自动连接",
+        description="拖入着色器编辑器时按文件名识别并连接贴图",
+        default=True,
+        update=texture_auto_link._save_preferences,
+    )
+    __annotations__.update(texture_auto_link.preference_properties())
 
     active_tab: EnumProperty(
         name="设置页面",
@@ -248,6 +266,7 @@ def register():
     workspace.register()
     utils.register()
     uv_manager.register()
+    object_mode_uv.register()
     material_manager.register()
     modifier_manager.register()
     edge_rail_rotate.register()
@@ -259,6 +278,7 @@ def register():
     smart_shortcuts.register()
     uv_bounds_checker.register()
     alpha_generator.register()
+    texture_auto_link.register()
     ui.register()
     shading_manager.register()
     modeling_tools.register()
@@ -274,6 +294,7 @@ def unregister():
     model_checker.unregister()
     shading_manager.unregister()
     ui.unregister()
+    texture_auto_link.unregister()
     alpha_generator.unregister()
     uv_bounds_checker.unregister()
     focus_tools.unregister()
@@ -285,6 +306,7 @@ def unregister():
     edge_rail_rotate.unregister()
     modifier_manager.unregister()
     material_manager.unregister()
+    object_mode_uv.unregister()
     uv_manager.unregister()
     utils.unregister()
     workspace.unregister()

@@ -6,6 +6,8 @@ import time
 from array import array
 from pathlib import Path
 
+from types import SimpleNamespace
+
 import bpy
 import bmesh
 import numpy as np
@@ -29,22 +31,11 @@ _PREVIOUS_COLOR_KEY = "_model_checker_previous_color_attribute"
 _PREVIOUS_COLOR_HAD_KEY = "_model_checker_previous_color_had_value"
 _DISPLAY_ATTR_BASE = "__ModelChecker_UVDisplay"
 _LEGACY_GROUP_PREFIX = ".Model Checker UV -"
-_GROUP_MATERIAL_KEY = "_model_checker_material"
-_GROUP_SIGNATURE_KEY = "_model_checker_checker_signature"
-_CHECKER_IMAGE_TAG = "_model_checker_temporary_checker_image"
-_CHECKER_IMAGE_SIGNATURE = "_model_checker_checker_image_signature"
 _CHECKER_FILE_IMAGE_TAG = "_model_checker_file_checker_image"
 _CHECKER_FILE_IMAGE_PATH = "_model_checker_file_checker_path"
-_CHECKER_BAKED_TAG = "_model_checker_baked_checker_image"
-_CHECKER_BAKED_SIGNATURE = "_model_checker_baked_checker_signature"
-_CHECKER_BAKE_SIZE = 2048
-_CHECKER_TEXTURE_NODE = "Checker Texture"
-_CHECKER_MIX_NODE = "Checker Opacity Mix"
-_CHECKER_MATERIAL_LAYOUT = "_model_checker_checker_material_layout"
-_CHECKER_MATERIAL_LAYOUT_VERSION = "v5"
 _REFRESH_BUDGET_SECONDS = 0.008
+_DIAGNOSTIC_TRIANGLE_BATCH_SIZE = 65536
 _REFRESH_RETRY_SECONDS = 0.01
-_CHECKER_WATCH_INTERVAL = 2.0
 _DIRECTION_CHECKER_PATH = Path(__file__).resolve().parent.parent / 'textures' / 'uv_checker_direction.png'
 CHECKER_PATTERN_ITEMS = (
     ('CLASSIC', "经典棋盘", "按密度与 A/B 颜色生成的棋盘格"),
@@ -109,7 +100,8 @@ def _ensure_display_attribute(mesh, edit_mode=False, domain='CORNER'):
         else:
             attribute = mesh.color_attributes.new(name=name, type='FLOAT_COLOR', domain=domain)
         mesh[_DISPLAY_ATTR_KEY] = name
-    mesh.color_attributes.active_color = attribute
+    if mesh.color_attributes.active_color != attribute:
+        mesh.color_attributes.active_color = attribute
     return name, attribute
 
 
@@ -198,79 +190,49 @@ def _loop_display_color(base):
     return (*base, 1.0)
 
 
-def _update_edit_mesh_colors(obj, layer_name, display_name, prefs):
+def _update_edit_mesh_colors(obj, layer_name, display_name, prefs, source_mesh=None):
+    from . import native_preview
+
     mesh = obj.data
     bm = bmesh.from_edit_mesh(mesh)
-    bm.verts.ensure_lookup_table()
-    bm.edges.ensure_lookup_table()
-    bm.faces.ensure_lookup_table()
-    bm.verts.index_update()
-    bm.faces.index_update()
-    uv_layer = bm.loops.layers.uv.get(layer_name)
     point_domain = bool(prefs.uv_show_stretch)
     color_layer = (
         bm.verts.layers.float_color.get(display_name)
         if point_domain
         else bm.loops.layers.float_color.get(display_name)
     )
-    if uv_layer is None or color_layer is None:
+    if color_layer is None:
         return False
 
-    check_stretch = bool(prefs.uv_show_stretch)
-    check_orientation = bool(prefs.uv_show_orientation)
-    max_stretch = [0.0] * len(bm.faces)
-    flipped_votes = [0] * len(bm.faces)
-    triangle_counts = [0] * len(bm.faces)
-    for triangle in bm.calc_loop_triangles():
-        loops = tuple(triangle)
-        face_index = loops[0].face.index
-        uvs = tuple(Vector(loop[uv_layer].uv) for loop in loops)
-        if check_stretch:
-            coords = tuple(obj.matrix_world @ loop.vert.co for loop in loops)
-            max_stretch[face_index] = max(
-                max_stretch[face_index], _triangle_stretch(coords, uvs),
-            )
-        if check_orientation:
-            uv_a = uvs[1] - uvs[0]
-            uv_b = uvs[2] - uvs[0]
-            if uv_a.x * uv_b.y - uv_a.y * uv_b.x < -1e-12:
-                flipped_votes[face_index] += 1
-        triangle_counts[face_index] += 1
-
-    face_colors = np.empty((len(bm.faces), 3), dtype=np.float64)
-    for face in bm.faces:
-        face_index = face.index
-        flipped = triangle_counts[face_index] > 0 and flipped_votes[face_index] * 2 >= triangle_counts[face_index]
-        face_colors[face_index] = _face_base_color(max_stretch[face_index], flipped, prefs)
-
+    snapshot = source_mesh if source_mesh is not None else native_preview._mesh_snapshot(mesh)
+    uv_layer = snapshot.uv_layers.get(layer_name)
+    if uv_layer is None:
+        return False
+    proxy = SimpleNamespace(data=snapshot, matrix_world=obj.matrix_world)
+    stretch, flipped = _object_face_stats(proxy, uv_layer, prefs, stats_dirty=True, write_cache=False)
+    face_colors = _face_base_colors_array(stretch, flipped, prefs)
     if point_domain:
-        point_sums = np.zeros((len(bm.verts), 3), dtype=np.float64)
-        point_counts = np.zeros(len(bm.verts), dtype=np.int32)
-        for face in bm.faces:
-            color = face_colors[face.index]
-            for vert in face.verts:
-                point_sums[vert.index] += color
-                point_counts[vert.index] += 1
-        point_colors = np.full((len(bm.verts), 3), 0.38, dtype=np.float64)
-        np.divide(
-            point_sums,
-            point_counts[:, None],
-            out=point_colors,
-            where=point_counts[:, None] > 0,
-        )
-        for vert in bm.verts:
-            vert[color_layer] = _loop_display_color(point_colors[vert.index])
+        totals = np.empty(len(snapshot.polygons), dtype=np.int32)
+        snapshot.polygons.foreach_get("loop_total", totals)
+        loop_vertices = _corner_vertices(snapshot)
+        loop_faces = np.repeat(np.arange(len(totals), dtype=np.int32), totals)
+        point_colors = _average_face_colors_at_points(
+            face_colors, loop_vertices, loop_faces, len(snapshot.vertices))
+        for vert, color in zip(bm.verts, point_colors):
+            vert[color_layer] = _loop_display_color(color)
     else:
-        for face in bm.faces:
-            base = face_colors[face.index]
+        for face, color in zip(bm.faces, face_colors):
+            rgba = _loop_display_color(color)
             for loop in face.loops:
-                loop[color_layer] = _loop_display_color(base)
+                loop[color_layer] = rgba
     # Set the echo guard before the BMesh write as well: depending on the
     # depsgraph flush point the handler can observe the update synchronously.
     # The token is an exact monotonic integer string (never a 32-bit RNA float).
     mesh[_COLOR_ECHO_TOKEN_KEY] = str(time.monotonic_ns())
     mesh[_COLOR_WRITE_TIME_KEY] = time.monotonic()
-    bmesh.update_edit_mesh(mesh, loop_triangles=True, destructive=False)
+    # Only custom color data changed; keep Blender from rebuilding loop
+    # triangles on every diagnostic refresh.
+    bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
     # Edit-mode writes need the same echo guard as object-mode writes: without
     # it the resulting depsgraph update re-marks the mesh dirty and the checker
     # rewrites its colours forever, which also invalidated the UV-bounds scan.
@@ -377,7 +339,6 @@ def select_uv_findings_in_edit_mode(objects, prefs):
         for face in findings:
             face.select_set(True)
         found_faces += len(findings)
-        bm.normal_update()
         bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
     return found_faces
 
@@ -546,7 +507,7 @@ def _read_stats_cache(
     count = len(mesh.polygons)
     stretch = np.empty(count, dtype=np.float32)
     stretch_attr.data.foreach_get("value", stretch)
-    flipped = np.empty(count, dtype=np.int32)
+    flipped = np.empty(count, dtype=np.intc)
     flipped_attr.data.foreach_get("value", flipped)
     if stored_matrix and stored_matrix != matrix_values:
         mesh[_STATS_MATRIX_KEY] = list(matrix_values)
@@ -563,14 +524,27 @@ def _write_stats_cache(
 ):
     stretch_attr, flipped_attr = _ensure_stats_attributes(mesh)
     stretch_attr.data.foreach_set("value", max_stretch.astype(np.float32))
-    flipped_attr.data.foreach_set("value", face_flipped.astype(np.int32))
+    flipped_attr.data.foreach_set("value", face_flipped.astype(np.intc))
     mesh[_STATS_UV_KEY] = uv_name
     mesh[_STATS_MATRIX_KEY] = list(matrix_values)
     mesh[_STATS_COUNT_KEY] = len(mesh.polygons)
     mesh[_STATS_FLAGS_KEY] = int(valid_flags)
 
 
-def _object_face_stats(obj, uv_layer, prefs, stats_dirty=False):
+def _corner_vertices(mesh):
+    # RNA expects a C int buffer. On Windows, np.int32 can expose a C long
+    # buffer and send foreach_get through its per-element conversion path.
+    values = np.empty(len(mesh.loops), dtype=np.intc)
+    if values.size:
+        attribute = mesh.attributes.get('.corner_vert')
+        if attribute is None:
+            mesh.loops.foreach_get("vertex_index", values)
+        else:
+            attribute.data.foreach_get("value", values)
+    return values
+
+
+def _object_face_stats(obj, uv_layer, prefs, stats_dirty=False, *, write_cache=True):
     mesh = obj.data
     matrix = np.asarray(obj.matrix_world, dtype=np.float64)
     matrix_values = tuple(value for row in obj.matrix_world for value in row)
@@ -595,73 +569,82 @@ def _object_face_stats(obj, uv_layer, prefs, stats_dirty=False):
         if triangle_count == 0:
             return np.zeros(polygon_count), np.zeros(polygon_count, dtype=bool)
 
-        if len(uv_layer.data) != len(mesh.loops):
+        if len(uv_layer.uv) != len(mesh.loops):
             # A scene switch / save / undo can expose an edit mesh whose UV
             # layer is momentarily detached; skip this refresh instead of
             # raising from the timer callback.
             return np.zeros(polygon_count), np.zeros(polygon_count, dtype=bool)
         uv_values = np.empty(len(mesh.loops) * 2, dtype=np.float32)
-        uv_layer.data.foreach_get("uv", uv_values)
+        uv_layer.uv.foreach_get("vector", uv_values)
         loop_uvs = uv_values.reshape(-1, 2).astype(np.float64)
 
         triangle_loops = np.empty(triangle_count * 3, dtype=np.int32)
         mesh.loop_triangles.foreach_get("loops", triangle_loops)
         triangle_loops = triangle_loops.reshape(-1, 3)
-        triangle_polygons = np.empty(triangle_count, dtype=np.int32)
-        mesh.loop_triangles.foreach_get("polygon_index", triangle_polygons)
+        triangle_polygons = np.empty(triangle_count, dtype=np.intc)
+        triangle_owners = getattr(mesh, "loop_triangle_polygons", None)
+        if triangle_owners is None:
+            mesh.loop_triangles.foreach_get("polygon_index", triangle_polygons)
+        else:
+            triangle_owners.foreach_get("value", triangle_polygons)
 
-        uvs = loop_uvs[triangle_loops]
+        triangle_counts = np.bincount(triangle_polygons, minlength=polygon_count)
+        max_stretch = np.zeros(polygon_count, dtype=np.float64)
+        flipped_votes = (
+            np.zeros(polygon_count, dtype=np.int32)
+            if need_orientation else None
+        )
         if need_stretch:
             vertices = np.empty(len(mesh.vertices) * 3, dtype=np.float32)
             mesh.vertices.foreach_get("co", vertices)
             local_coords = vertices.reshape(-1, 3).astype(np.float64)
             world_coords = local_coords @ matrix[:3, :3].T + matrix[:3, 3]
-            loop_vertices = np.empty(len(mesh.loops), dtype=np.int32)
-            mesh.loops.foreach_get("vertex_index", loop_vertices)
-            coords = world_coords[loop_vertices[triangle_loops]]
-            stretch, flipped_triangles = _triangle_stretch_array(
-                coords, uvs, include_flipped=need_orientation,
-            )
-        else:
-            stretch = None
-            flipped_triangles = (
-                _triangle_flipped_array(uvs)
-                if need_orientation
-                else np.zeros(triangle_count, dtype=bool)
-            )
+            loop_vertices = _corner_vertices(mesh)
+        for start in range(0, triangle_count, _DIAGNOSTIC_TRIANGLE_BATCH_SIZE):
+            end = min(start + _DIAGNOSTIC_TRIANGLE_BATCH_SIZE, triangle_count)
+            batch_loops = triangle_loops[start:end]
+            batch_uvs = loop_uvs[batch_loops]
+            batch_polygons = triangle_polygons[start:end]
+            polygon_starts = np.flatnonzero(np.r_[True, batch_polygons[1:] != batch_polygons[:-1]])
+            batch_face_indices = batch_polygons[polygon_starts]
 
-        # loop_triangles are grouped by polygon, so reduceat replaces the much
-        # slower ufunc.at accumulation when each polygon has triangles.
-        triangle_counts = np.bincount(triangle_polygons, minlength=polygon_count)
-        if polygon_count and triangle_counts.size == polygon_count and triangle_counts.all():
-            starts = np.concatenate(([0], np.cumsum(triangle_counts)[:-1])).astype(np.int64)
-            max_stretch = (
-                np.maximum.reduceat(stretch, starts)
-                if need_stretch
-                else np.zeros(polygon_count, dtype=np.float64)
-            )
-            if need_orientation:
-                flipped_votes = np.add.reduceat(flipped_triangles.astype(np.int32), starts)
-                face_flipped = flipped_votes * 2 >= triangle_counts
-            else:
-                face_flipped = np.zeros(polygon_count, dtype=bool)
-        else:
-            max_stretch = np.zeros(polygon_count, dtype=np.float64)
             if need_stretch:
-                np.maximum.at(max_stretch, triangle_polygons, stretch)
-            if need_orientation:
-                flipped_votes = np.zeros(polygon_count, dtype=np.int32)
-                np.add.at(flipped_votes, triangle_polygons, flipped_triangles.astype(np.int32))
-                face_flipped = (triangle_counts > 0) & (flipped_votes * 2 >= triangle_counts)
+                batch_coords = world_coords[loop_vertices[batch_loops]]
+                batch_stretch, batch_flipped = _triangle_stretch_array(
+                    batch_coords,
+                    batch_uvs,
+                    include_flipped=need_orientation,
+                )
+                batch_face_stretch = np.maximum.reduceat(batch_stretch, polygon_starts)
+                np.maximum.at(max_stretch, batch_face_indices, batch_face_stretch)
+            elif need_orientation:
+                batch_flipped = _triangle_flipped_array(batch_uvs)
             else:
-                face_flipped = np.zeros(polygon_count, dtype=bool)
+                batch_flipped = None
+
+            if need_orientation:
+                batch_face_flipped = np.add.reduceat(
+                    batch_flipped.astype(np.int32), polygon_starts,
+                )
+                np.add.at(
+                    flipped_votes,
+                    batch_face_indices,
+                    batch_face_flipped,
+                )
+
+        face_flipped = (
+            (triangle_counts > 0) & (flipped_votes * 2 >= triangle_counts)
+            if need_orientation
+            else np.zeros(polygon_count, dtype=bool)
+        )
         valid_flags = (
             ( _STATS_STRETCH_VALID if need_stretch else 0)
             | (_STATS_ORIENTATION_VALID if need_orientation else 0)
         )
-        _write_stats_cache(
-            mesh, max_stretch, face_flipped, uv_layer.name, matrix_values, valid_flags,
-        )
+        if write_cache:
+            _write_stats_cache(
+                mesh, max_stretch, face_flipped, uv_layer.name, matrix_values, valid_flags,
+            )
 
     return max_stretch, face_flipped
 
@@ -684,8 +667,7 @@ def _update_object_mesh_colors(obj, uv_layer, display_attr, prefs, stats_dirty=F
             loop_faces[polygon.loop_indices] = polygon.index
 
     if display_attr.domain == 'POINT':
-        loop_vertices = np.empty(len(mesh.loops), dtype=np.int32)
-        mesh.loops.foreach_get("vertex_index", loop_vertices)
+        loop_vertices = _corner_vertices(mesh)
         point_colors = _average_face_colors_at_points(
             face_colors,
             loop_vertices,
@@ -705,69 +687,11 @@ def _update_object_mesh_colors(obj, uv_layer, display_attr, prefs, stats_dirty=F
 
 
 def _remove_legacy_preview(obj):
-    modifier = _legacy_preview_modifier(obj)
-    if modifier is None:
-        return
-    # Keep the node group / material alive: Blender's undo memfiles can still
-    # reference them after the modifier is removed, and freeing them here makes
-    # undo decode crash (modifier ID-link on a freed node tree).
-    obj.modifiers.remove(modifier)
-
-
-def _checker_image(prefs):
-    density = min(max(int(prefs.uv_checker_density), 1), 256)
-    signature = repr((
-        "lowres-v2",
-        density,
-        float(prefs.uv_checker_opacity),
-        tuple(prefs.uv_checker_color_a),
-        tuple(prefs.uv_checker_color_b),
-    ))
-    image = next((
-        candidate for candidate in bpy.data.images
-        if candidate.get(_CHECKER_IMAGE_TAG, False)
-    ), None)
-    size = density * 2
-    if image is None:
-        image = bpy.data.images.new(
-            ".Model Checker UV 棋盘格",
-            width=size,
-            height=size,
-            alpha=False,
-            float_buffer=False,
-        )
-        image[_CHECKER_IMAGE_TAG] = True
-        image.colorspace_settings.name = 'Non-Color'
-    elif tuple(image.size) != (size, size):
-        image.scale(size, size)
-    if image.get(_CHECKER_IMAGE_SIGNATURE, "") == signature:
-        return image
-
-    opacity = min(max(float(prefs.uv_checker_opacity), 0.0), 1.0)
-    background = (0.38, 0.38, 0.38)
-    colors = []
-    for color in (prefs.uv_checker_color_a, prefs.uv_checker_color_b):
-        colors.append(array('f', (
-            *(background[channel] + (float(color[channel]) - background[channel]) * opacity
-              for channel in range(3)),
-            1.0,
-        )))
-
-    even_row = array('f')
-    odd_row = array('f')
-    for cell_x in range(density):
-        even_row.extend(colors[cell_x % 2] * 2)
-        odd_row.extend(colors[(cell_x + 1) % 2] * 2)
-
-    pixels = array('f')
-    for cell_y in range(density):
-        row = even_row if cell_y % 2 == 0 else odd_row
-        pixels.extend(row)
-        pixels.extend(row)
-    image.pixels.foreach_set(pixels)
-    image.update()
-    image[_CHECKER_IMAGE_SIGNATURE] = signature
-    return image
+    for modifier in tuple(obj.modifiers):
+        if (modifier.type == 'NODES' and modifier.node_group is not None
+                and modifier.node_group.name.startswith(_LEGACY_GROUP_PREFIX)):
+            # Undo memfiles can still reference the node group and material.
+            obj.modifiers.remove(modifier)
 
 
 def _resolved_checker_path(path_value):
@@ -803,271 +727,12 @@ def _file_checker_image(path_value):
     return image
 
 
-def _read_image_pixels(image):
-    width, height = image.size
-    buffer = np.empty(width * height * 4, dtype=np.float32)
-    image.pixels.foreach_get(buffer)
-    return buffer.reshape(height, width, 4)
-
-
-def _scaled_image_pixels(image, size, colorspace):
-    """Return a ``size x size`` float RGBA array using Blender's own scaling."""
-    temp = image.copy()
-    try:
-        temp.colorspace_settings.name = colorspace
-        temp.scale(size, size)
-        return _read_image_pixels(temp)
-    finally:
-        bpy.data.images.remove(temp)
-
-
-def _baked_checker_image(source, density, opacity):
-    """Tile the source image by density so Solid/Texture shows it correctly.
-
-    ``density / 8`` is the number of UV repeats; for non-integer values the
-    last repeat is cropped, exactly like the checker's density semantics. The
-    opacity is baked into the pixels (Solid/Texture ignores material nodes).
-    """
-    size = _CHECKER_BAKE_SIZE
-    repeat = min(max(int(density), 1), 256) / 8.0
-    opacity = min(max(float(opacity), 0.0), 1.0)
-    colorspace = source.colorspace_settings.name
-    signature = repr((source.filepath, density, opacity, colorspace, size))
-    baked = next((
-        image for image in bpy.data.images
-        if image.get(_CHECKER_BAKED_TAG, False)
-    ), None)
-    if baked is not None and baked.get(_CHECKER_BAKED_SIGNATURE, "") == signature:
-        return baked
-    if baked is None:
-        baked = bpy.data.images.new(
-            ".Model Checker UV 图像棋盘格",
-            width=size, height=size, alpha=False, float_buffer=False,
-        )
-        baked[_CHECKER_BAKED_TAG] = True
-    elif tuple(baked.size) != (size, size):
-        baked.scale(size, size)
-    baked.colorspace_settings.name = colorspace
-
-    if repeat >= 1.0:
-        tile_size = max(1, int(round(size / repeat)))
-        tile = _scaled_image_pixels(source, tile_size, colorspace)
-        tiles = int(math.ceil(size / tile_size))
-        pixels = np.tile(tile, (tiles, tiles, 1))[:size, :size]
-    else:
-        # Density 1-7 zooms into the centre of the image (fewer cells).
-        source_pixels = _read_image_pixels(source)
-        height, width = source_pixels.shape[:2]
-        crop = max(1, int(round(min(width, height) * repeat)))
-        x0 = (width - crop) // 2
-        y0 = (height - crop) // 2
-        crop_pixels = np.ascontiguousarray(
-            source_pixels[y0:y0 + crop, x0:x0 + crop])
-        temp = bpy.data.images.new(
-            ".Model Checker UV 裁剪", width=crop, height=crop,
-            alpha=False, float_buffer=False)
-        try:
-            temp.colorspace_settings.name = colorspace
-            temp.pixels.foreach_set(crop_pixels.ravel())
-            temp.scale(size, size)
-            pixels = _read_image_pixels(temp)
-        finally:
-            bpy.data.images.remove(temp)
-
-    pixels = np.ascontiguousarray(pixels, dtype=np.float32)
-    background = 0.38
-    pixels[..., :3] = background + (pixels[..., :3] - background) * opacity
-    baked.pixels.foreach_set(pixels.ravel())
-    baked.update()
-    baked[_CHECKER_BAKED_SIGNATURE] = signature
-    return baked
-
-
-def _checker_interpolation(settings):
-    return 'Closest' if getattr(settings, 'uv_checker_pattern', 'CLASSIC') == 'CLASSIC' else 'Linear'
-
-
-def _checker_texture(settings):
-    """Return ``(image, opacity_is_baked_into_pixels)`` for the active pattern."""
-    pattern = getattr(settings, 'uv_checker_pattern', 'CLASSIC')
-    density = min(max(int(settings.uv_checker_density), 1), 256)
-    opacity = min(max(float(settings.uv_checker_opacity), 0.0), 1.0)
-    if pattern == 'DIRECTION':
-        source = _file_checker_image(str(_DIRECTION_CHECKER_PATH))
-        if source is not None:
-            return _baked_checker_image(source, density, opacity), True
-    elif pattern == 'CUSTOM':
-        source = _file_checker_image(getattr(settings, 'uv_checker_custom_image', ''))
-        if source is not None:
-            return _baked_checker_image(source, density, opacity), True
-    # Missing custom/direction file: fall back to the generated checker so the
-    # preview never goes blank.
-    return _checker_image(settings), True
-
-
-def _remove_checker_images():
-    """Keep checker images for the session (undo memfiles may reference them).
-
-    Orphan datablocks are not written to the .blend, and reusing the tagged
-    datablocks keeps memory bounded while avoiding freed-ID crashes on undo.
-    """
-    return
-
-
-def _build_checker_material(material, uv_name, display_name, prefs):
-    material.use_nodes = True
-    material.node_tree.nodes.clear()
-    nodes = material.node_tree.nodes
-    links = material.node_tree.links
-    principled = nodes.new('ShaderNodeBsdfPrincipled')
-    principled.inputs['Roughness'].default_value = 0.72
-    output = nodes.new('ShaderNodeOutputMaterial')
-
-    surface_color = None
-    if prefs.uv_show_checker:
-        image, opacity_baked = _checker_texture(prefs)
-        texture = nodes.new('ShaderNodeTexImage')
-        texture.name = _CHECKER_TEXTURE_NODE
-        texture.image = image
-        texture.interpolation = _checker_interpolation(prefs)
-        texture.extension = 'REPEAT'
-        texture.select = True
-        nodes.active = texture
-        if uv_name:
-            uv_map = nodes.new('ShaderNodeUVMap')
-            uv_map.uv_map = uv_name
-            links.new(uv_map.outputs['UV'], texture.inputs['Vector'])
-        # The opacity mix is part of the base layout: keeping it means a
-        # pattern switch only updates values instead of rebuilding the tree.
-        mix = nodes.new('ShaderNodeMixRGB')
-        mix.name = _CHECKER_MIX_NODE
-        mix.blend_type = 'MIX'
-        mix.inputs['Color1'].default_value = (0.38, 0.38, 0.38, 1.0)
-        mix.inputs['Fac'].default_value = (0.0 if opacity_baked
-                                          else min(max(float(prefs.uv_checker_opacity), 0.0), 1.0))
-        links.new(texture.outputs['Color'], mix.inputs['Color2'])
-        surface_color = mix.outputs['Color']
-
-    if display_name and (prefs.uv_show_stretch or prefs.uv_show_orientation):
-        diagnostic_color = nodes.new('ShaderNodeVertexColor')
-        diagnostic_color.layer_name = display_name
-        if surface_color is None:
-            surface_color = diagnostic_color.outputs['Color']
-        else:
-            mix = nodes.new('ShaderNodeMixRGB')
-            mix.blend_type = 'MIX'
-            mix.inputs['Fac'].default_value = 0.68
-            links.new(surface_color, mix.inputs['Color1'])
-            links.new(diagnostic_color.outputs['Color'], mix.inputs['Color2'])
-            surface_color = mix.outputs['Color']
-
-    if surface_color is not None:
-        links.new(surface_color, principled.inputs['Base Color'])
-    links.new(principled.outputs['BSDF'], output.inputs['Surface'])
-    material[_CHECKER_MATERIAL_LAYOUT] = _CHECKER_MATERIAL_LAYOUT_VERSION
-
-
-def _update_checker_material(material, prefs):
-    """Switch the checker texture in place, without touching node topology."""
-    if material.get(_CHECKER_MATERIAL_LAYOUT, "") != _CHECKER_MATERIAL_LAYOUT_VERSION:
-        return False
-    tree = material.node_tree
-    texture = tree.nodes.get(_CHECKER_TEXTURE_NODE)
-    mix = tree.nodes.get(_CHECKER_MIX_NODE)
-    if texture is None or mix is None:
-        return False
-    image, opacity_baked = _checker_texture(prefs)
-    texture.image = image
-    texture.interpolation = _checker_interpolation(prefs)
-    texture.extension = 'REPEAT'
-    mix.inputs['Fac'].default_value = (0.0 if opacity_baked
-                                      else min(max(float(prefs.uv_checker_opacity), 0.0), 1.0))
-    return True
-
-
-_SHARED_CHECKER_GROUP = ".Model Checker UV - Checker"
-_SHARED_CHECKER_MATERIAL = ".Model Checker UV - Checker"
-
-
-def _checker_signature(settings):
-    pattern = getattr(settings, 'uv_checker_pattern', 'CLASSIC')
-    custom_path = getattr(settings, 'uv_checker_custom_image', '') if pattern == 'CUSTOM' else ''
-    return repr((
-        "shared-checker-v5",
-        pattern,
-        custom_path,
-        int(settings.uv_checker_density),
-        float(settings.uv_checker_opacity),
-        tuple(settings.uv_checker_color_a),
-        tuple(settings.uv_checker_color_b),
-    ))
-
-
-def _detach_checker_modifiers():
-    """Drop every checker modifier so the material can be changed safely.
-
-    Blender evaluates materials referenced by geometry-node modifiers on a
-    worker thread; editing or freeing that material while the depsgraph is
-    evaluating it can crash (ntree_copy_data). Detaching all modifiers first
-    guarantees no evaluated copy references the material during the update.
-    """
-    for obj in bpy.data.objects:
-        if obj.type != 'MESH':
-            continue
-        modifier = _legacy_preview_modifier(obj)
-        if modifier is not None:
-            obj.modifiers.remove(modifier)
-
-
-def _shared_checker_group(prefs):
-    """One node group + one material shared by every object preview."""
-    group = bpy.data.node_groups.get(_SHARED_CHECKER_GROUP)
-    if group is None or getattr(group, "bl_idname", "") != 'GeometryNodeTree':
-        group = bpy.data.node_groups.new(_SHARED_CHECKER_GROUP, 'GeometryNodeTree')
-        group.is_modifier = True
-        group.interface.new_socket(name="Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
-        group.interface.new_socket(name="Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
-        group.nodes.clear()
-        group_input = group.nodes.new('NodeGroupInput')
-        group_output = group.nodes.new('NodeGroupOutput')
-        set_material = group.nodes.new('GeometryNodeSetMaterial')
-        material = bpy.data.materials.get(_SHARED_CHECKER_MATERIAL)
-        if material is None:
-            material = bpy.data.materials.new(_SHARED_CHECKER_MATERIAL)
-        set_material.inputs['Material'].default_value = material
-        group.links.new(group_input.outputs['Geometry'], set_material.inputs['Geometry'])
-        group.links.new(set_material.outputs['Geometry'], group_output.inputs['Geometry'])
-        group[_GROUP_MATERIAL_KEY] = material.name
-        group[_GROUP_SIGNATURE_KEY] = ""
-
-    material = bpy.data.materials.get(_SHARED_CHECKER_MATERIAL)
-    if material is None:
-        material = bpy.data.materials.new(_SHARED_CHECKER_MATERIAL)
-        for node in group.nodes:
-            if node.bl_idname == 'GeometryNodeSetMaterial':
-                node.inputs['Material'].default_value = material
-                break
-        group[_GROUP_MATERIAL_KEY] = material.name
-
-    signature = _checker_signature(prefs)
-    if group.get(_GROUP_SIGNATURE_KEY, "") != signature:
-        # Prefer an in-place update: rebuilding the material's node tree while
-        # the checker modifier is being evaluated can crash Blender's depsgraph.
-        if not _update_checker_material(material, prefs):
-            _build_checker_material(material, "", "", prefs)
-        group[_GROUP_SIGNATURE_KEY] = signature
-    return group
-
-
-def _ensure_checker_modifier(obj, uv_name, display_name, prefs):
-    group = _shared_checker_group(prefs)
-    modifier = _legacy_preview_modifier(obj)
-    if modifier is None:
-        modifier = obj.modifiers.new("模型检查 UV 棋盘格", 'NODES')
-    modifier.node_group = group
-    modifier.show_render = False
-    modifier.show_in_editmode = True
-    return modifier
+def checker_overlay_image(prefs):
+    if prefs.uv_checker_pattern == 'DIRECTION':
+        return _file_checker_image(str(_DIRECTION_CHECKER_PATH))
+    if prefs.uv_checker_pattern == 'CUSTOM':
+        return _file_checker_image(prefs.uv_checker_custom_image)
+    return None
 
 
 def _restore_active_color_attribute(mesh, display_name):
@@ -1172,8 +837,14 @@ def _ensure_preview(obj, prefs, force_update=False):
         return False
     active_uv_name = active_uv.name
     needs_color_diagnostics = bool(prefs.uv_show_stretch or prefs.uv_show_orientation)
+    display_recreated = False
     if needs_color_diagnostics:
         display_domain = 'POINT' if prefs.uv_show_stretch else 'CORNER'
+        previous_display = mesh.color_attributes.get(mesh.get(_DISPLAY_ATTR_KEY, ""))
+        display_recreated = (
+            previous_display is None or previous_display.domain != display_domain
+            or previous_display.data_type != 'FLOAT_COLOR'
+        )
         display_name, display_attr = _ensure_display_attribute(
             mesh,
             edit_mode=obj.mode == 'EDIT',
@@ -1206,7 +877,7 @@ def _ensure_preview(obj, prefs, force_update=False):
     stored_matrix = tuple(mesh.get(_DISPLAY_MATRIX_KEY, ()))
     if not needs_color_diagnostics:
         updated = True
-    elif force_update:
+    elif force_update or display_recreated:
         updated = False
     elif stored_signature == signature and stored_matrix:
         # Same look; only skip when the object moved by a conformal transform.
@@ -1214,72 +885,41 @@ def _ensure_preview(obj, prefs, force_update=False):
     else:
         updated = False
     if not updated:
-        if obj.mode == 'EDIT':
-            updated = False
-            for _attempt in range(3):
-                updated = _update_edit_mesh_colors(obj, active_uv_name, display_name, prefs)
-                if updated:
-                    break
+        state = bpy.context.scene.model_checker_state
+        entry = _find_mesh_state(state, mesh)
+        if entry is None:
+            entry = state.uv_mesh_states.add()
+            entry.mesh_uid = str(mesh.session_uid)
+        snapshot = native_preview._mesh_snapshot(mesh) if obj.mode == 'EDIT' else mesh
+        # Compare inputs to drop depsgraph notifications caused by our own output.
+        source = mesh_source_signature(snapshot, include_positions=prefs.uv_show_stretch)
+        stats_changed = source != entry.source_signature
+        same_display = (
+            stored_signature == signature and bool(stored_matrix)
+            and (not prefs.uv_show_stretch or _conformal_delta(stored_matrix, matrix_values))
+        )
+        if not stats_changed and same_display and not display_recreated:
+            updated = True
+        elif obj.mode == 'EDIT':
+            updated = _update_edit_mesh_colors(
+                obj, active_uv_name, display_name, prefs, source_mesh=snapshot)
         else:
             current_uv = mesh.uv_layers.get(active_uv_name)
-            updated = current_uv is not None
-            if updated:
-                _update_object_mesh_colors(obj, current_uv, display_attr, prefs, stats_dirty=force_update)
+            updated = current_uv is not None and _update_object_mesh_colors(
+                obj, current_uv, display_attr, prefs, stats_dirty=stats_changed)
+        if updated:
+            entry.source_signature = source
     if updated and needs_color_diagnostics:
-        mesh[_DISPLAY_SIGNATURE_KEY] = signature
-        mesh[_DISPLAY_MATRIX_KEY] = matrix_values
-    if prefs.uv_show_checker:
-        checker_modifier = _ensure_checker_modifier(obj, active_uv_name, display_name, prefs)
-        checker_modifier.show_viewport = not needs_color_diagnostics
-    else:
-        _remove_legacy_preview(obj)
+        if stored_signature != signature:
+            mesh[_DISPLAY_SIGNATURE_KEY] = signature
+        if stored_matrix != matrix_values:
+            mesh[_DISPLAY_MATRIX_KEY] = matrix_values
+    _remove_legacy_preview(obj)
     return updated
 
 
-def _start_checker_watchdog():
-    if not bpy.app.timers.is_registered(_checker_watchdog):
-        bpy.app.timers.register(_checker_watchdog, first_interval=_CHECKER_WATCH_INTERVAL)
-
-
-def _checker_watchdog():
-    """Cheap poll: only rebuild previews when the visible object set changed.
-
-    Replaces the old behaviour of recomputing every mesh 4x per second while
-    the checker preview was enabled.
-    """
-    context = bpy.context
-    scene = context.scene
-    if scene is None or not hasattr(scene, "model_checker_state"):
-        return None
-    addon = context.preferences.addons.get(__package__.split('.')[0])
-    if addon is None or not addon.preferences.uv_show_checker:
-        return None
-    state = scene.model_checker_state
-    if state.refresh_in_progress or state.uv_display_full_refresh:
-        return _CHECKER_WATCH_INTERVAL
-    if getattr(addon.preferences, 'uv_display_mode', 'CLASSIC') == 'MATERIAL':
-        from . import native_preview
-        if any(native_preview.modifier_for(obj) is None
-               for obj in visible_meshes(scene, context.view_layer) if obj.data.uv_layers.active):
-            mark_full_refresh(state)
-            start_refresh_timer()
-        return _CHECKER_WATCH_INTERVAL
-    group = bpy.data.node_groups.get(_SHARED_CHECKER_GROUP)
-    if group is None:
-        mark_full_refresh(state)
-        start_refresh_timer()
-        return _CHECKER_WATCH_INTERVAL
-    for obj in visible_meshes(scene, context.view_layer):
-        modifier = _legacy_preview_modifier(obj)
-        if modifier is None or modifier.node_group is not group:
-            mark_full_refresh(state)
-            start_refresh_timer()
-            return _CHECKER_WATCH_INTERVAL
-    return _CHECKER_WATCH_INTERVAL
-
-
 def refresh_timer():
-    from . import native_preview
+    from . import checker_texture, native_preview
     context = bpy.context
     scene = context.scene
     if scene is None or not hasattr(scene, "model_checker_state"):
@@ -1292,8 +932,6 @@ def refresh_timer():
     prefs = addon.preferences
     active = _feature_enabled(prefs)
     if not state.uv_display_dirty:
-        if prefs.uv_show_checker:
-            _start_checker_watchdog()
         if not active:
             restore_viewport_mode(scene)
         return None
@@ -1315,17 +953,6 @@ def refresh_timer():
         mark_full_refresh(state)
         full_refresh = True
 
-    checker_group = bpy.data.node_groups.get(_SHARED_CHECKER_GROUP)
-    checker_changed = (
-        prefs.uv_show_checker
-        and checker_group is not None
-        and checker_group.get(_GROUP_SIGNATURE_KEY, "") != _checker_signature(prefs)
-    )
-    if checker_changed:
-        # See _detach_checker_modifiers: never touch the checker material while
-        # a geometry-nodes modifier still references it.
-        _detach_checker_modifiers()
-
     state.refresh_in_progress = True
     try:
         if full_refresh:
@@ -1333,8 +960,11 @@ def refresh_timer():
             visible_objects = set(visible_meshes(scene, context.view_layer)) if active else set()
             visible_mesh_data = {obj.data for obj in visible_objects}
             cursor = max(0, min(int(state.uv_display_refresh_cursor), len(scene_objects)))
-            if cursor == 0 and getattr(prefs, 'uv_display_mode', 'CLASSIC') != 'MATERIAL':
+            if prefs.uv_show_checker and cursor == 0:
+                checker_texture.refresh(visible_objects, prefs)
+            if cursor == 0 and (not active or getattr(prefs, 'uv_display_mode', 'CLASSIC') != 'MATERIAL'):
                 state.uv_mesh_states.clear()
+                state.uv_native_delta_key = ''
             deadline = time.perf_counter() + _REFRESH_BUDGET_SECONDS
             for index in range(cursor, len(scene_objects)):
                 obj = scene_objects[index]
@@ -1357,20 +987,18 @@ def refresh_timer():
             state.uv_display_full_refresh = False
             state.uv_display_dirty = False
         else:
-            dirty_meshes = {item.mesh for item in dirty_entries if item.mesh is not None}
+            dirty_meshes = {item.mesh_uid for item in dirty_entries}
             objects_by_mesh = {}
             for obj in scene.objects:
-                if (obj.type == 'MESH' and obj.data in dirty_meshes
-                        and obj.visible_get(view_layer=context.view_layer)):
-                    objects_by_mesh.setdefault(obj.data, []).append(obj)
+                if obj.type != 'MESH':
+                    continue
+                mesh_uid = str(obj.data.session_uid)
+                if mesh_uid in dirty_meshes and obj.visible_get(view_layer=context.view_layer):
+                    objects_by_mesh.setdefault(mesh_uid, []).append(obj)
 
             deadline = time.perf_counter() + _REFRESH_BUDGET_SECONDS
             for index, item in enumerate(dirty_entries):
-                mesh = item.mesh
-                if mesh is None:
-                    item.dirty = False
-                    continue
-                for obj in objects_by_mesh.get(mesh, ()):
+                for obj in objects_by_mesh.get(item.mesh_uid, ()):
                     _ensure_preview(obj, prefs, force_update=not item.transform_only)
                 item.dirty = False
                 item.transform_only = False
@@ -1382,18 +1010,13 @@ def refresh_timer():
         state.refresh_in_progress = False
     if state.uv_display_dirty:
         return _REFRESH_RETRY_SECONDS
-    if not prefs.uv_show_checker:
-        _remove_checker_images()
-    if prefs.uv_show_checker:
-        _start_checker_watchdog()
-        return None
     if active:
         return None
     restore_viewport_mode(scene)
     return None
 
 
-def mesh_source_signature(mesh):
+def mesh_source_signature(mesh, *, include_positions=True):
     """Hash only the mesh inputs used by UV diagnostics, excluding display colors."""
     digest = hashlib.blake2b(digest_size=16)
     active_uv = mesh.uv_layers.active
@@ -1401,34 +1024,38 @@ def mesh_source_signature(mesh):
     digest.update(active_uv_name.encode('utf-8'))
     digest.update(str((len(mesh.vertices), len(mesh.loops), len(mesh.polygons))).encode('ascii'))
 
-    coordinates = array('f', [0.0]) * (len(mesh.vertices) * 3)
-    if coordinates:
+    if include_positions and len(mesh.vertices):
+        coordinates = array('f', [0.0]) * (len(mesh.vertices) * 3)
         mesh.vertices.foreach_get("co", coordinates)
-        digest.update(coordinates.tobytes())
+        digest.update(coordinates)
 
-    loop_vertices = array('i', [0]) * len(mesh.loops)
-    if loop_vertices:
-        mesh.loops.foreach_get("vertex_index", loop_vertices)
-        digest.update(loop_vertices.tobytes())
+    digest.update(_corner_vertices(mesh))
 
     loop_totals = array('i', [0]) * len(mesh.polygons)
     if loop_totals:
         mesh.polygons.foreach_get("loop_total", loop_totals)
-        digest.update(loop_totals.tobytes())
+        digest.update(loop_totals)
+        if not include_positions and len(mesh.loops) != len(mesh.polygons) * 3:
+            # Shape changes can re-tessellate n-gons and alter their UV votes.
+            mesh.calc_loop_triangles()
+            triangle_loops = array('i', [0]) * (len(mesh.loop_triangles) * 3)
+            if triangle_loops:
+                mesh.loop_triangles.foreach_get("loops", triangle_loops)
+                digest.update(triangle_loops)
 
     if active_uv is not None:
-        uv_coordinates = array('f', [0.0]) * (len(active_uv.data) * 2)
+        uv_coordinates = array('f', [0.0]) * (len(active_uv.uv) * 2)
         if uv_coordinates:
-            active_uv.data.foreach_get("uv", uv_coordinates)
-            digest.update(uv_coordinates.tobytes())
+            active_uv.uv.foreach_get("vector", uv_coordinates)
+            digest.update(uv_coordinates)
     return digest.hexdigest()
 
 
 def _find_mesh_state(state, mesh):
-    mesh_pointer = mesh.as_pointer()
+    mesh_uid = str(mesh.session_uid)
     return next((
         item for item in state.uv_mesh_states
-        if item.mesh is not None and item.mesh.as_pointer() == mesh_pointer
+        if item.mesh_uid == mesh_uid
     ), None)
 
 
@@ -1436,7 +1063,7 @@ def _store_mesh_source_signature(state, mesh):
     item = _find_mesh_state(state, mesh)
     if item is None:
         item = state.uv_mesh_states.add()
-        item.mesh = mesh
+        item.mesh_uid = str(mesh.session_uid)
     item.source_signature = mesh_source_signature(mesh)
     item.dirty = False
     return item
@@ -1459,7 +1086,7 @@ def mark_mesh_dirty(state, mesh, force=False, transform_only=False):
     item = _find_mesh_state(state, mesh)
     if item is None:
         item = state.uv_mesh_states.add()
-        item.mesh = mesh
+        item.mesh_uid = str(mesh.session_uid)
     item.dirty = True
     # `force` bypasses the output-write echo guard. `transform_only` separately
     # tells the refresh to reuse cached UV statistics if the mesh is unchanged.
@@ -1541,7 +1168,6 @@ def remove_checker_previews():
     for obj in tuple(bpy.data.objects):
         if obj.type == 'MESH':
             _remove_legacy_preview(obj)
-    _remove_checker_images()
 
 
 def restore_viewport_mode(scene, preferred_area=None):
@@ -1568,11 +1194,9 @@ def restore_viewport_mode(scene, preferred_area=None):
 
 
 def cleanup_all():
-    from . import native_preview
+    from . import checker_texture, native_preview
+    checker_texture.clear()
     native_preview.suspend_for_save()
-    for scene in bpy.data.scenes:
-        if hasattr(scene, 'model_checker_state'):
-            scene.model_checker_state.uv_native_materials.clear()
     stop_refresh_timer()
     for obj in tuple(bpy.data.objects):
         if obj.type != 'MESH':
@@ -1582,4 +1206,3 @@ def cleanup_all():
             _remove_diagnostic_attributes(obj.data)
     for scene in bpy.data.scenes:
         restore_viewport_mode(scene)
-    _remove_checker_images()

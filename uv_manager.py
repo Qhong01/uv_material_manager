@@ -16,6 +16,25 @@ def set_uv_status(context, message):
     if status:
         status.message = message
 
+
+def _refresh_uv_diagnostics_for_layer(scene):
+    """Refresh enabled UV checks after the active UV map changes."""
+    if scene is None or not hasattr(scene, 'model_checker_state'):
+        return
+    addon = bpy.context.preferences.addons.get(__package__.split('.')[0])
+    if addon is None or not any((
+            addon.preferences.uv_show_stretch,
+            addon.preferences.uv_show_checker,
+            addon.preferences.uv_show_orientation,
+    )):
+        return
+
+    from .model_checker import diagnostic
+    state = scene.model_checker_state
+    state.overlay_cache_dirty = True
+    diagnostic.mark_full_refresh(state)
+    diagnostic.start_refresh_timer()
+
 # =========================================================================
 # UV层独立专属缝合边管理器 (Per-UV-Layer Seams Manager)
 # =========================================================================
@@ -222,6 +241,8 @@ class UVAutoSync:
                     count += 1
         finally:
             cls._is_syncing = False
+        if count:
+            _refresh_uv_diagnostics_for_layer(context.scene)
         return count
 
     @classmethod
@@ -286,6 +307,9 @@ class UVAutoSync:
         finally:
             cls._is_syncing = False
 
+        if has_active_change:
+            _refresh_uv_diagnostics_for_layer(scene)
+
 
 @persistent
 def uv_depsgraph_update_handler(scene, depsgraph):
@@ -310,6 +334,8 @@ class UV_OT_AddLayer(Operator):
             layers.active_index = len(layers)-1
             UVSeamsManager.load_seams_for_uv(obj)
             sync_uv_layers(obj)
+            UVAutoSync.record_active_index(obj.name, layers.active_index)
+            _refresh_uv_diagnostics_for_layer(context.scene)
             set_uv_status(context, f"已新建 UV 层：{new_layer.name}")
         return {'FINISHED'}
 
@@ -338,6 +364,8 @@ class UV_OT_RemoveLayer(Operator):
                 pass
         UVSeamsManager.load_seams_for_uv(obj)
         sync_uv_layers(obj)
+        UVAutoSync.record_active_index(obj.name, layers.active_index)
+        _refresh_uv_diagnostics_for_layer(context.scene)
         set_uv_status(context, f"已删除 UV 层：{old_active_name or '当前层'}")
         return {'FINISHED'}
 
@@ -675,11 +703,24 @@ class UV_UL_LayersList(UIList):
 # UV复制粘贴功能
 # =========================================================================
 
-def _is_uv_loop_selected(loop_uv):
+def _is_uv_loop_selected(loop, uv_layer):
+    """Read UV selection from BMLoop, with legacy BMLoopUV fallbacks."""
+    if any(getattr(loop, attribute, False)
+           for attribute in ('uv_select_vert', 'uv_select_edge')):
+        return True
+    loop_uv = loop[uv_layer]
     return any(
         getattr(loop_uv, attribute, False)
-        for attribute in ('uv_select_vert', 'uv_select_edge', 'select', 'select_edge')
+        for attribute in ('select', 'select_edge')
     )
+
+
+def _active_bmesh_uv_layer(obj, bm):
+    """Get the BMesh UV layer corresponding to the object's active UV map."""
+    active_uv = obj.data.uv_layers.active
+    if active_uv is None:
+        return None
+    return bm.loops.layers.uv.get(active_uv.name)
 
 
 def _uv_faces_share_island(face_a, face_b, edge, uv_layer):
@@ -699,18 +740,21 @@ def _uv_faces_share_island(face_a, face_b, edge, uv_layer):
     return all((uv_a[vert] - uv_b[vert]).length < 1e-6 for vert in edge.verts)
 
 
-def _selected_uv_islands(bm, uv_layer, use_uv_select_sync):
+def _selected_uv_islands(bm, uv_layer, use_uv_select_sync, mesh_select_mode):
     visible_faces = [face for face in bm.faces if not face.hide]
     seed_faces = set()
     for face in visible_faces:
-        mesh_selected = (
-            use_uv_select_sync
-            and (face.select
-                 or any(vert.select for vert in face.verts)
-                 or any(edge.select for edge in face.edges))
-        )
-        uv_selected = any(_is_uv_loop_selected(loop[uv_layer]) for loop in face.loops)
-        if mesh_selected or uv_selected:
+        if use_uv_select_sync and mesh_select_mode[2]:
+            face_selected = face.select
+        elif use_uv_select_sync and mesh_select_mode[1]:
+            face_selected = all(loop.edge.select for loop in face.loops)
+        elif use_uv_select_sync and mesh_select_mode[0]:
+            face_selected = all(loop.vert.select for loop in face.loops)
+        else:
+            face_selected = any(
+                _is_uv_loop_selected(loop, uv_layer) for loop in face.loops
+            )
+        if face_selected:
             seed_faces.add(face)
 
     if not seed_faces:
@@ -789,7 +833,7 @@ class UV_OT_CopyActiveLayer(Operator):
             bm.faces.ensure_lookup_table()
             bm.faces.index_update()
             bm.verts.index_update()
-            uv_layer_bm = bm.loops.layers.uv.active
+            uv_layer_bm = _active_bmesh_uv_layer(obj, bm)
             if not uv_layer_bm:
                 if not is_in_edit:
                     bm.free()
@@ -801,6 +845,7 @@ class UV_OT_CopyActiveLayer(Operator):
                     bm,
                     uv_layer_bm,
                     getattr(context.tool_settings, 'use_uv_select_sync', False),
+                    tuple(context.tool_settings.mesh_select_mode),
                 )
 
             is_partial = bool(selected_islands)
@@ -815,16 +860,19 @@ class UV_OT_CopyActiveLayer(Operator):
                 faces_to_record = list(bm.faces)
 
             face_data = {}
-            for f in faces_to_record:
-                face_data[f.index] = {
-                    'uv': [tuple(l[uv_layer_bm].uv) for l in f.loops],
-                    'pin_uv': [l[uv_layer_bm].pin_uv for l in f.loops],
-                    'verts': [l.vert.index for l in f.loops],
-                }
-
-            all_loops = [loop for face in bm.faces for loop in face.loops]
-            uv_data = [tuple(loop[uv_layer_bm].uv) for loop in all_loops]
-            pin_uv = [loop[uv_layer_bm].pin_uv for loop in all_loops]
+            if is_partial:
+                for f in faces_to_record:
+                    face_data[f.index] = {
+                        'uv': [tuple(l[uv_layer_bm].uv) for l in f.loops],
+                        'pin_uv': [l[uv_layer_bm].pin_uv for l in f.loops],
+                        'verts': [l.vert.index for l in f.loops],
+                    }
+                uv_data = []
+                pin_uv = []
+            else:
+                all_loops = [loop for face in bm.faces for loop in face.loops]
+                uv_data = [tuple(loop[uv_layer_bm].uv) for loop in all_loops]
+                pin_uv = [loop[uv_layer_bm].pin_uv for loop in all_loops]
 
             if not is_in_edit:
                 bm.free()
@@ -833,7 +881,7 @@ class UV_OT_CopyActiveLayer(Operator):
                 'obj_name': obj.name,
                 'mesh_name': obj.data.name,
                 'vertex_count': len(obj.data.vertices),
-                'loop_count': len(all_loops),
+                'loop_count': len(obj.data.loops),
                 'face_count': len(faces_to_record),
                 'is_partial': is_partial,
                 'island_count': len(selected_islands) if is_partial else 0,
@@ -992,9 +1040,15 @@ class UV_OT_PasteToActiveLayer(Operator):
                         self.report({'WARNING'}, f"复制的 UV 数据与目标拓扑不匹配，已跳过：{obj.name}")
                         continue
 
-                uv_layer = bm.loops.layers.uv.active
+                active_uv = obj.data.uv_layers.active
+                uv_layer = _active_bmesh_uv_layer(obj, bm)
                 if not uv_layer:
-                    uv_layer = bm.loops.layers.uv.new(obj.data.uv_layers.active.name if obj.data.uv_layers.active else "UVMap")
+                    if active_uv is not None:
+                        if not is_in_edit:
+                            bm.free()
+                        self.report({'WARNING'}, f"找不到当前活动 UV 层：{obj.name}")
+                        continue
+                    uv_layer = bm.loops.layers.uv.new("UVMap")
 
                 # 局部复制时只应用剪贴板记录的 UV 岛，不检查粘贴时的当前选择。
                 if is_partial:
@@ -1067,27 +1121,54 @@ classes = (
     UV_OT_ClearCurrentSeams,
 )
 
+
+def _registered_classes_named(cls):
+    """Return registered versions of a class, including older reload copies."""
+    registered_classes = []
+    if getattr(cls, "is_registered", False):
+        registered_classes.append(cls)
+    for base in cls.__bases__:
+        for candidate in base.__subclasses__():
+            if (candidate.__name__ == cls.__name__
+                    and candidate.__module__ == cls.__module__
+                    and getattr(candidate, "is_registered", False)
+                    and candidate not in registered_classes):
+                registered_classes.append(candidate)
+    return registered_classes
+
+
+def _remove_registered_classes():
+    """Remove UV manager RNA classes left behind by a partial add-on reload."""
+    if hasattr(bpy.types.Scene, "um_uv_operation_status"):
+        del bpy.types.Scene.um_uv_operation_status
+    for cls in reversed(classes):
+        for registered in _registered_classes_named(cls):
+            bpy.utils.unregister_class(registered)
+
+
 def register():
-    bpy.utils.register_class(UVOperationStatus)
-    bpy.types.Scene.um_uv_operation_status = PointerProperty(
-        type=UVOperationStatus,
-        options={'SKIP_SAVE'}
-    )
     for cls in classes:
-        if cls is not UVOperationStatus:
+        registered_classes = _registered_classes_named(cls)
+        if (not getattr(cls, "is_registered", False)
+                and registered_classes):
+            _remove_registered_classes()
+            break
+    for cls in classes:
+        if not getattr(cls, "is_registered", False):
             bpy.utils.register_class(cls)
+    if not hasattr(bpy.types.Scene, "um_uv_operation_status"):
+        bpy.types.Scene.um_uv_operation_status = PointerProperty(
+            type=UVOperationStatus,
+            options={'SKIP_SAVE'}
+        )
 
     if uv_depsgraph_update_handler not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(uv_depsgraph_update_handler)
+    UVAutoSync._last_active_index.clear()
+    UVAutoSync._last_render_index.clear()
 
 
 def unregister():
     if uv_depsgraph_update_handler in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(uv_depsgraph_update_handler)
-
-    for cls in reversed(classes):
-        if cls is not UVOperationStatus:
-            bpy.utils.unregister_class(cls)
-    if hasattr(bpy.types.Scene, "um_uv_operation_status"):
-        del bpy.types.Scene.um_uv_operation_status
-    bpy.utils.unregister_class(UVOperationStatus)
+    _remove_registered_classes()

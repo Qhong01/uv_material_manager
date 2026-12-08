@@ -3,6 +3,8 @@
 import bpy
 import bmesh
 import blf
+import numpy as np
+from array import array
 from pathlib import Path
 from contextlib import contextmanager
 from bpy.app.handlers import persistent
@@ -14,6 +16,8 @@ from bpy.types import Menu, Operator, PropertyGroup
 _LAYER_COUNTER_DRAW_HANDLE = None
 _LAYER_COUNTER_FONT_PATH = None
 _LAYER_COUNTER_FONT_ID = 0
+_BULK_FACE_THRESHOLD = 16000
+_VISIBILITY_DOMAINS = (('verts', '.hide_vert'), ('edges', '.hide_edge'), ('faces', '.hide_poly'))
 
 
 class FocusHiddenObject(PropertyGroup):
@@ -44,9 +48,15 @@ class FocusHiddenFace(PropertyGroup):
     vertices: StringProperty()
 
 
+class FocusHiddenFaceMesh(PropertyGroup):
+    object: PointerProperty(type=bpy.types.Object)
+    face_count: IntProperty()
+
+
 class FocusFaceVisibilityLevel(PropertyGroup):
     hide_kind: StringProperty(default='UNSELECTED')
     hidden_faces: CollectionProperty(type=FocusHiddenFace)
+    hidden_meshes: CollectionProperty(type=FocusHiddenFaceMesh)
     modifiers: CollectionProperty(type=FocusModifierVisibility)
 
 
@@ -98,6 +108,8 @@ def _focus_modifier_type(mod):
 
 
 def _hide_focus_modifiers(scene, level, modifiers):
+    if not modifiers:
+        return
     with _focus_modifier_changes(scene):
         for obj, mod in modifiers:
             entry = level.modifiers.add()
@@ -108,6 +120,8 @@ def _hide_focus_modifiers(scene, level, modifiers):
 
 
 def _restore_focus_modifiers(scene, level):
+    if not level.modifiers:
+        return
     with _focus_modifier_changes(scene):
         for entry in level.modifiers:
             obj = entry.object
@@ -122,18 +136,92 @@ def _face_key(face):
     return ','.join(str(vert.index) for vert in face.verts)
 
 
+def _tracked_bmesh(obj):
+    bm = bmesh.from_edit_mesh(obj.data)
+    bm.verts.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    bm.verts.index_update()
+    bm.faces.index_update()
+    return bm
+
+
+@contextmanager
+def _focus_mesh_snapshot(bm):
+    # BMesh owns edit-mode arrays. Export into an unlinked mesh so the
+    # visibility and connectivity attributes can be read in bulk.
+    snapshot = bpy.data.meshes.new('.UVMM Focus Snapshot')
+    try:
+        bm.to_mesh(snapshot)
+        yield snapshot
+    finally:
+        bpy.data.meshes.remove(snapshot)
+
+
+def _face_flags(mesh, name, size):
+    values = np.zeros(size, dtype=np.bool_)
+    attribute = mesh.attributes.get(name)
+    if attribute is not None:
+        attribute.data.foreach_get('value', values)
+    return values
+
+
+def _visibility_masks(mesh):
+    sizes = (len(mesh.vertices), len(mesh.edges), len(mesh.polygons))
+    return tuple(np.packbits(_face_flags(mesh, attribute, size)).tobytes()
+                 for (_, attribute), size in zip(_VISIBILITY_DOMAINS, sizes))
+
+
+def _bulk_face_targets(bm, selected):
+    with _focus_mesh_snapshot(bm) as mesh:
+        face_count = len(mesh.polygons)
+        target = (_face_flags(mesh, '.select_poly', face_count) == selected)
+        target &= ~_face_flags(mesh, '.hide_poly', face_count)
+        indices = np.flatnonzero(target).astype(np.int32)
+        if not len(indices):
+            return None
+        records = _bulk_face_topology(mesh, target, indices)
+        sizes = (len(mesh.vertices), len(mesh.edges), face_count, len(mesh.loops))
+        return indices, array('i', records.tobytes()), (_visibility_masks(mesh), sizes)
+
+
+def _bulk_face_topology(mesh, target, indices):
+    lengths = np.empty(len(target), dtype=np.int32)
+    mesh.polygons.foreach_get('loop_total', lengths)
+    corners = np.empty(len(mesh.loops), dtype=np.int32)
+    mesh.attributes['.corner_vert'].data.foreach_get('value', corners)
+    vertices = corners[np.repeat(target, lengths)]
+    counts = lengths[indices]
+    offsets = np.cumsum(counts + 2, dtype=np.intp) - counts - 2
+    records = np.empty(len(vertices) + len(indices) * 2, dtype=np.int32)
+    is_vertex = np.ones(len(records), dtype=np.bool_)
+    is_vertex[offsets] = False
+    is_vertex[offsets + 1] = False
+    records[offsets] = indices
+    records[offsets + 1] = counts
+    records[is_vertex] = vertices
+    return records
+
+
 def _edit_face_targets(context, selected):
     targets = []
     for obj in _edit_meshes(context):
-        bm = bmesh.from_edit_mesh(obj.data)
-        bm.verts.ensure_lookup_table()
-        bm.faces.ensure_lookup_table()
-        bm.verts.index_update()
-        bm.faces.index_update()
-        faces = [(face.index, _face_key(face)) for face in bm.faces
-                 if not face.hide and face.select == selected]
-        if faces:
-            targets.append((obj, faces))
+        if selected and obj.data.total_face_sel == 0:
+            continue
+        bm = _tracked_bmesh(obj)
+        if len(bm.faces) >= _BULK_FACE_THRESHOLD:
+            target = _bulk_face_targets(bm, selected)
+            if target is not None:
+                targets.append((obj, *target))
+            continue
+        indices = array('i')
+        topology = array('i')
+        for face in bm.faces:
+            if not face.hide and face.select == selected:
+                indices.append(face.index)
+                topology.extend((face.index, len(face.verts)))
+                topology.extend(vertex.index for vertex in face.verts)
+        if indices:
+            targets.append((obj, indices, topology, None))
     return targets
 
 
@@ -141,30 +229,113 @@ def _hide_faces_as_level(scene, targets, hide_kind):
     stack = scene.uvmm_focus_face_stack
     level = stack.levels.add()
     level.hide_kind = hide_kind
-    for obj, faces in targets:
-        for face_index, vertices in faces:
-            entry = level.hidden_faces.add()
+    try:
+        for obj, indices, topology, _ in targets:
+            entry = level.hidden_meshes.add()
             entry.object = obj
-            entry.face_index = face_index
-            entry.vertices = vertices
-    for obj, faces in targets:
+            entry.face_count = len(indices)
+            entry['topology'] = topology
+    except (ReferenceError, RuntimeError, TypeError, ValueError, OverflowError):
+        stack.levels.remove(len(stack.levels) - 1)
+        raise
+    stack.is_updating = True
+    try:
+        for entry, (obj, indices, _, state) in zip(level.hidden_meshes, targets):
+            bm = bmesh.from_edit_mesh(obj.data)
+            bm.faces.ensure_lookup_table()
+            for index in indices:
+                bm.faces[int(index)].hide_set(True)
+            if state is not None:
+                before, sizes = state
+                with _focus_mesh_snapshot(bm) as mesh:
+                    after = _visibility_masks(mesh)
+                entry['mesh_uid'] = str(obj.data.session_uid)
+                entry['mesh_sizes'] = array('i', sizes)
+                entry['face_indices'] = array('i', indices.tobytes())
+                for (domain, _), previous, current in zip(_VISIBILITY_DOMAINS, before, after):
+                    entry[f'before_{domain}'] = previous
+                    entry[f'after_{domain}'] = current
+            bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+    finally:
+        stack.is_updating = False
+    return sum(len(indices) for _, indices, _, _ in targets)
+
+
+def _tracked_rows(entry):
+    rows = memoryview(entry['topology'])
+    offset = 0
+    for _ in range(entry.face_count):
+        index, length = rows[offset], rows[offset + 1]
+        offset += 2
+        yield index, rows[offset:offset + length]
+        offset += length
+
+
+def _restore_bulk_face_level(level, edit_objects):
+    if level.hidden_faces or not level.hidden_meshes:
+        return False
+    entries = {entry.object: entry for entry in level.hidden_meshes}
+    if any(obj not in edit_objects or str(obj.data.session_uid) != entry.get('mesh_uid')
+           for obj, entry in entries.items()):
+        return False
+
+    changes = []
+    previous_count = 0
+    reveal_count = 0
+    for obj in edit_objects:
+        entry = entries.get(obj)
+        with _focus_mesh_snapshot(bmesh.from_edit_mesh(obj.data)) as mesh:
+            masks = _visibility_masks(mesh)
+            sizes = (len(mesh.vertices), len(mesh.edges), len(mesh.polygons), len(mesh.loops))
+        if entry is None:
+            if any(any(mask) for mask in masks):
+                return False
+            continue
+        if tuple(entry['mesh_sizes']) != sizes:
+            return False
+        for (domain, _), mask, size in zip(_VISIBILITY_DOMAINS, masks, sizes):
+            if mask != entry[f'after_{domain}']:
+                return False
+            before = np.unpackbits(np.frombuffer(entry[f'before_{domain}'], dtype=np.uint8), count=size)
+            after = np.unpackbits(np.frombuffer(mask, dtype=np.uint8), count=size)
+            reveal = after & (1 - before)
+            previous_count += int(np.count_nonzero(before))
+            reveal_count += int(np.count_nonzero(reveal))
+            changes.append((obj, domain, before, reveal))
+
+    # Only use native reveal when every hidden element has been accounted for.
+    # In a nested level the previous masks are restored in each domain as a unit.
+    use_native = bpy.ops.mesh.reveal.poll() and previous_count < reveal_count
+    if use_native:
+        if 'FINISHED' not in bpy.ops.mesh.reveal('EXEC_DEFAULT', False, select=False):
+            return False
+        if not previous_count:
+            return True
+    edited = set()
+    for obj, domain, previous, reveal in changes:
+        indices = np.flatnonzero(previous if use_native else reveal).tolist()
+        if not indices:
+            continue
         bm = bmesh.from_edit_mesh(obj.data)
-        bm.verts.ensure_lookup_table()
-        bm.faces.ensure_lookup_table()
-        bm.verts.index_update()
-        bm.faces.index_update()
-        for face_index, vertices in faces:
-            if face_index >= len(bm.faces) or _face_key(bm.faces[face_index]) != vertices:
-                stack.levels.remove(len(stack.levels) - 1)
-                raise RuntimeError("编辑网格在隐藏前发生变化")
-    for obj, faces in targets:
-        bm = bmesh.from_edit_mesh(obj.data)
-        bm.faces.ensure_lookup_table()
-        for face_index, _ in faces:
-            bm.faces[face_index].hide_set(True)
-        bm.normal_update()
+        elements = getattr(bm, domain)
+        elements.ensure_lookup_table()
+        for index in indices:
+            elements[index].hide = use_native
+        edited.add(obj)
+    for obj in edited:
         bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
-    return len(level.hidden_faces)
+    return True
+
+
+def _validate_bulk_faces(bm, entry):
+    indices = np.asarray(memoryview(entry['face_indices']))
+    if not len(indices) or indices[0] < 0 or indices[-1] >= len(bm.faces):
+        return None
+    with _focus_mesh_snapshot(bm) as mesh:
+        target = np.zeros(len(mesh.polygons), dtype=np.bool_)
+        target[indices] = True
+        records = _bulk_face_topology(mesh, target, indices)
+    return indices.tolist() if np.array_equal(records, memoryview(entry['topology'])) else None
 
 
 def _restore_last_face_level(scene, context):
@@ -172,37 +343,74 @@ def _restore_last_face_level(scene, context):
     if not stack.levels:
         return None
     level = stack.levels[-1]
-    edit_objects = {obj.as_pointer(): obj for obj in _edit_meshes(context)}
+    objects = _edit_meshes(context)
+    stack.is_updating = True
+    try:
+        if _restore_bulk_face_level(level, set(objects)):
+            restored = sum(entry.face_count for entry in level.hidden_meshes)
+            _restore_focus_modifiers(scene, level)
+            stack.levels.remove(len(stack.levels) - 1)
+            return restored
+    finally:
+        stack.is_updating = False
+    edit_objects = {obj.as_pointer(): obj for obj in objects}
     faces_by_object = {}
+    meshes = {}
+    for entry in level.hidden_meshes:
+        obj = entry.object
+        if obj is None or obj.as_pointer() not in edit_objects:
+            _restore_focus_modifiers(scene, level)
+            return -1
+        bm = _tracked_bmesh(obj)
+        meshes[obj] = bm
+        if 'face_indices' in entry:
+            faces = _validate_bulk_faces(bm, entry)
+            if faces is None:
+                _restore_focus_modifiers(scene, level)
+                return -1
+            faces_by_object[obj] = faces
+            continue
+        faces = []
+        for index, vertices in _tracked_rows(entry):
+            if index < 0 or index >= len(bm.faces):
+                _restore_focus_modifiers(scene, level)
+                return -1
+            face = bm.faces[index]
+            if len(face.verts) != len(vertices) or any(
+                    vertex.index != saved for vertex, saved in zip(face.verts, vertices)):
+                _restore_focus_modifiers(scene, level)
+                return -1
+            faces.append(index)
+        faces_by_object[obj] = faces
     for entry in level.hidden_faces:
         obj = entry.object
         if obj is None or obj.as_pointer() not in edit_objects:
             _restore_focus_modifiers(scene, level)
             return -1
-        bm = bmesh.from_edit_mesh(obj.data)
-        bm.verts.ensure_lookup_table()
-        bm.faces.ensure_lookup_table()
-        bm.verts.index_update()
-        bm.faces.index_update()
-        if entry.face_index >= len(bm.faces):
+        bm = meshes.get(obj)
+        if bm is None:
+            bm = meshes[obj] = _tracked_bmesh(obj)
+        if entry.face_index < 0 or entry.face_index >= len(bm.faces):
             _restore_focus_modifiers(scene, level)
             return -1
         face = bm.faces[entry.face_index]
         if _face_key(face) != entry.vertices:
             _restore_focus_modifiers(scene, level)
             return -1
-        faces_by_object.setdefault(obj.as_pointer(), (obj, []))[1].append(
-            entry.face_index)
-    for obj, faces in faces_by_object.values():
-        bm = bmesh.from_edit_mesh(obj.data)
-        bm.faces.ensure_lookup_table()
-        for face_index in faces:
-            bm.faces[face_index].hide_set(False)
-        bm.normal_update()
-        bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
-    restored = len(level.hidden_faces)
-    _restore_focus_modifiers(scene, level)
-    stack.levels.remove(len(stack.levels) - 1)
+        faces_by_object.setdefault(obj, []).append(entry.face_index)
+    restored = sum(len(faces) for faces in faces_by_object.values())
+    stack.is_updating = True
+    try:
+        for obj, faces in faces_by_object.items():
+            bm = bmesh.from_edit_mesh(obj.data)
+            bm.faces.ensure_lookup_table()
+            for index in faces:
+                bm.faces[index].hide_set(False)
+            bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+        _restore_focus_modifiers(scene, level)
+        stack.levels.remove(len(stack.levels) - 1)
+    finally:
+        stack.is_updating = False
     return restored
 
 
@@ -325,8 +533,10 @@ class VIEW3D_OT_UVMMHideUnselected(Operator):
 
     def _execute_edit_mesh(self, context):
         stack = context.scene.uvmm_focus_face_stack
-        selected = _edit_face_targets(context, True)
-        if (stack.levels and stack.levels[-1].hide_kind == 'SELECTED') or not selected:
+        restore_selected = stack.levels and stack.levels[-1].hide_kind == 'SELECTED'
+        if restore_selected or not any(
+                face.select and not face.hide for obj in _edit_meshes(context)
+                for face in bmesh.from_edit_mesh(obj.data).faces):
             restored = _restore_last_face_level(context.scene, context)
             if restored == -1:
                 stack.levels.remove(len(stack.levels) - 1)
@@ -589,33 +799,33 @@ def _clear_focus_stack_when_all_revealed(scene, depsgraph):
     _tag_viewports_redraw()
 
 
-def _face_entry_is_hidden(entry):
-    obj = entry.object
+def _hidden_face_vertices(obj, index, mesh_faces):
     if obj is None or obj.type != 'MESH':
-        return False
+        return None
+    faces = mesh_faces.get(obj)
+    if faces is None:
+        faces = _tracked_bmesh(obj).faces if obj.mode == 'EDIT' else obj.data.polygons
+        mesh_faces[obj] = faces
+    if not 0 <= index < len(faces) or not faces[index].hide:
+        return None
+    face = faces[index]
+    return tuple(vertex.index for vertex in face.verts) if obj.mode == 'EDIT' else tuple(face.vertices)
 
-    bm = None
-    owns_bmesh = obj.mode != 'EDIT'
-    try:
-        if owns_bmesh:
-            bm = bmesh.new()
-            bm.from_mesh(obj.data)
-        else:
-            bm = bmesh.from_edit_mesh(obj.data)
-        bm.faces.ensure_lookup_table()
-        bm.verts.ensure_lookup_table()
-        bm.faces.index_update()
-        if entry.face_index < 0 or entry.face_index >= len(bm.faces):
-            return False
-        face = bm.faces[entry.face_index]
-        if _face_key(face) != entry.vertices:
-            return False
-        return face.hide
-    except (ReferenceError, RuntimeError, TypeError, ValueError):
-        return False
-    finally:
-        if owns_bmesh and bm is not None:
-            bm.free()
+
+def _face_level_has_hidden_faces(level, mesh_faces):
+    for entry in level.hidden_meshes:
+        obj = entry.object
+        if obj is None:
+            continue
+        for index, vertices in _tracked_rows(entry):
+            current = _hidden_face_vertices(obj, index, mesh_faces)
+            if current is not None and current == tuple(vertices):
+                return True
+    for entry in level.hidden_faces:
+        vertices = _hidden_face_vertices(entry.object, entry.face_index, mesh_faces)
+        if vertices is not None and ','.join(map(str, vertices)) == entry.vertices:
+            return True
+    return False
 
 
 def _clear_face_stack_when_all_revealed(scene):
@@ -623,10 +833,11 @@ def _clear_face_stack_when_all_revealed(scene):
     if face_stack is None or not face_stack.levels or face_stack.is_updating:
         return False
 
+    mesh_faces = {}
     for level in face_stack.levels:
-        if not level.hidden_faces and level.modifiers:
+        if not (level.hidden_meshes or level.hidden_faces) and level.modifiers:
             return False
-        if any(_face_entry_is_hidden(entry) for entry in level.hidden_faces):
+        if _face_level_has_hidden_faces(level, mesh_faces):
             return False
 
     face_stack.is_updating = True
@@ -641,6 +852,13 @@ def _clear_face_stack_when_all_revealed(scene):
 
 @persistent
 def _clear_focus_face_stack_when_all_revealed(scene, depsgraph):
+    stack = getattr(scene, 'uvmm_focus_face_stack', None)
+    if stack is None or not stack.levels or stack.is_updating:
+        return
+    if depsgraph is not None and not any(isinstance(update.id, (
+            bpy.types.Mesh, bpy.types.Object, bpy.types.Scene, bpy.types.Collection,
+    )) for update in depsgraph.updates):
+        return
     if _clear_face_stack_when_all_revealed(scene):
         _tag_viewports_redraw()
 
@@ -667,6 +885,7 @@ _CLASSES = (
     FocusVisibilityLevel,
     FocusVisibilityStack,
     FocusHiddenFace,
+    FocusHiddenFaceMesh,
     FocusFaceVisibilityLevel,
     FocusFaceVisibilityStack,
     VIEW3D_OT_UVMMFocusSelected,

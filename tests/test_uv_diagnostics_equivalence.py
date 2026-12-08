@@ -2,7 +2,7 @@
 """UV 诊断颜色与旧版逐三角实现的一致性测试。
 
 新版用 numpy 向量化计算，必须与 scalar 参考实现逐通道一致；
-同时验证棋盘格预览改为共享节点组/材质后没有回退。
+同时验证 UV 视口预览不会修改实际材质槽。
 """
 
 import unittest
@@ -251,37 +251,40 @@ def test_degenerate_uv_maps_to_full_stretch(ctx):
         _set_mode()
 
 
-def test_checker_preview_is_shared(ctx):
-    _set_mode(checker=True, display_mode='MATERIAL')
-    try:
-        ctx.reset_scene()
-        objects = [ctx.add_grid(name=f"checker_{index}") for index in range(4)]
-        diagnostic.stop_refresh_timer()
-        state = bpy.context.scene.model_checker_state
-        diagnostic.mark_full_refresh(state)
-        interval = diagnostic.refresh_timer()
-        assert interval is None, "checker 刷新结束后不应返回 0.25 秒的循环间隔"
-
-        groups = {
-            modifier.node_group.name
-            for obj in objects
-            for modifier in obj.modifiers
-            if modifier.type == "NODES" and modifier.node_group is not None
-        }
-        assert len(groups) == 1, f"期望共享 1 个节点组，实际 {len(groups)}"
-
-        materials = {
-            obj.modifiers[0].node_group.nodes["Set Material"].inputs["Material"].default_value.name
-            for obj in objects
-            if obj.modifiers
-        }
-        assert len(materials) == 1, f"期望共享 1 个材质，实际 {len(materials)}"
-
-        # 刷新完成后不应再以 0.25s 周期反复重算（watchdog 低频兜底即可）。
-        assert bpy.app.timers.is_registered(diagnostic._checker_watchdog)
-    finally:
-        _set_mode()
-        diagnostic.refresh_timer()
+def test_preview_leaves_material_slots_intact_when_baking_geometry(ctx):
+    for mode in ('CLASSIC', 'MATERIAL'):
+        for action in ('CONVERT', 'APPLY'):
+            ctx.reset_scene()
+            obj = ctx.add_grid(name=f"checker_{mode}_{action}")
+            original = bpy.data.materials.new("Checker test original")
+            obj.data.materials.append(original)
+            mirror = obj.modifiers.new("Original mirror", 'MIRROR')
+            ctx.activate(obj)
+            _set_mode(checker=True, stretch=mode == 'MATERIAL',
+                      orientation=mode == 'MATERIAL', display_mode=mode)
+            try:
+                diagnostic.stop_refresh_timer()
+                state = bpy.context.scene.model_checker_state
+                diagnostic.mark_full_refresh(state)
+                for _attempt in range(50):
+                    if diagnostic.refresh_timer() is None:
+                        break
+                assert not state.uv_display_dirty
+                bpy.context.view_layer.update()
+                evaluated = obj.evaluated_get(bpy.context.evaluated_depsgraph_get())
+                assert [material.original for material in evaluated.data.materials] == [original]
+                assert list(obj.modifiers) == [mirror]
+                assert obj.data.users == 1
+                if action == 'CONVERT':
+                    assert bpy.ops.object.convert(target='MESH') == {'FINISHED'}
+                else:
+                    assert bpy.ops.object.modifier_apply(modifier=mirror.name) == {'FINISHED'}
+                obj = bpy.context.object
+                assert list(obj.data.materials) == [original]
+                assert all(polygon.material_index == 0 for polygon in obj.data.polygons)
+            finally:
+                _set_mode()
+                diagnostic.refresh_timer()
 
 
 def test_checker_only_preview_skips_mesh_signature(ctx):
@@ -328,19 +331,14 @@ def test_material_style_change_updates_shader_without_full_refresh(ctx):
         prefs.uv_stretch_strength = old_strength + 0.25
 
         assert not state.uv_display_dirty, "材质显示参数变化不应触发整场景刷新"
-        strength_nodes = [
-            node for node in bpy.data.materials
-            if node.get('uvmm_native_preview', False) and node.use_nodes
-            for node in node.node_tree.nodes
-            if node.get('uvmm_role') == 'strength'
-        ]
-        assert strength_nodes, "测试材质中应有拉伸强度节点"
-        assert abs(strength_nodes[0].inputs[1].default_value - 1.0 / prefs.uv_stretch_strength) < 1e-6
+        assert abs(prefs.uv_stretch_strength - old_strength - 0.25) < 1e-6
+        assert list(obj.data.materials) == [source]
+        assert not obj.modifiers
     finally:
         _set_mode()
 
 
-def test_complex_scene_preview_reuses_material_pipeline(ctx):
+def test_complex_scene_preview_does_not_assign_materials(ctx):
     from uv_material_manager.model_checker import native_preview
 
     _set_mode(stretch=True, orientation=True, checker=True, display_mode='MATERIAL')
@@ -360,14 +358,16 @@ def test_complex_scene_preview_reuses_material_pipeline(ctx):
         diagnostic.mark_full_refresh(state)
         native_preview.prepare_display(bpy.context, _prefs())
         for _attempt in range(500):
-            interval = diagnostic.refresh_timer()
-            if interval is None and not state.uv_display_dirty:
+            diagnostic.refresh_timer()
+            depsgraph = bpy.context.evaluated_depsgraph_get()
+            if not state.uv_display_dirty:
                 break
 
-        preview_modifiers = [native_preview.modifier_for(obj) for obj in objects]
-        assert all(preview_modifiers), "复杂场景中的每个可见模型都应有预览绑定"
-        groups = {modifier.node_group.as_pointer() for modifier in preview_modifiers}
-        assert len(groups) == 1, "相同材质组合应共享节点组，避免每个模型重复建立评估节点树"
+        for obj in objects:
+            evaluated = obj.evaluated_get(depsgraph)
+            assert [material.original for material in evaluated.data.materials] == [source]
+            assert not obj.modifiers
+            assert obj.data.attributes.get(native_preview.STRETCH) is not None
         assert not state.uv_display_dirty, "复杂场景刷新应完成且不进入轮询重算"
     finally:
         _set_mode()
@@ -404,6 +404,126 @@ def test_mesh_change_refreshes_only_that_mesh(ctx):
         _set_mode()
 
 
+def test_material_edit_updates_only_changed_faces(ctx):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import numpy as np
+
+    from uv_material_manager.model_checker import native_preview
+
+    _set_mode(stretch=True, orientation=True, checker=True, display_mode='MATERIAL')
+    try:
+        obj = _prepare(ctx, distort=True)
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        bpy.context.view_layer.update()
+        bpy.ops.object.mode_set(mode='EDIT')
+        native_preview.ensure_preview(obj, _prefs(), dirty=True)
+        bm = bmesh.from_edit_mesh(obj.data)
+        bm.faces.ensure_lookup_table()
+        face = bm.faces[10]
+        uv = bm.loops.layers.uv.get(obj.data.uv_layers.active.name)
+        first, second = face.loops[:2]
+        original = first[uv].uv.copy()
+        first[uv].uv = second[uv].uv
+        second[uv].uv = original
+        bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+
+        with patch.object(diagnostic, '_object_face_stats', wraps=diagnostic._object_face_stats) as full:
+            native_preview.ensure_preview(obj, _prefs(), dirty=True)
+            full.assert_not_called()
+
+        snapshot = native_preview._mesh_snapshot(obj.data)
+        proxy = SimpleNamespace(data=snapshot, matrix_world=obj.matrix_world)
+        stretch, flipped = diagnostic._object_face_stats(
+            proxy, snapshot.uv_layers.active, _prefs(), stats_dirty=True, write_cache=False)
+        points = bm.verts.layers.float[native_preview.STRETCH]
+        corners = bm.loops.layers.float[native_preview.FLIPPED]
+        np.testing.assert_allclose(
+            [vert[points] for vert in bm.verts],
+            native_preview._point_stretch(snapshot, stretch), atol=1e-6, rtol=0)
+        np.testing.assert_array_equal(
+            [loop[corners] for polygon in bm.faces for loop in polygon.loops],
+            np.repeat(flipped, [len(polygon.vertices) for polygon in snapshot.polygons]))
+    finally:
+        if bpy.context.mode == 'EDIT_MESH':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        _set_mode()
+
+
+def test_load_discards_saved_refresh_deadline(ctx):
+    import time
+
+    from uv_material_manager import model_checker
+
+    ctx.reset_scene()
+    state = bpy.context.scene.model_checker_state
+    state.uv_display_defer_until = time.monotonic() + 3600
+    state.refresh_in_progress = True
+    model_checker._restore_overlay_settings(None)
+    assert state.uv_display_defer_until == 0.0
+    assert not state.refresh_in_progress
+
+
+def test_dense_uv_translation_reuses_material_metrics(ctx):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import numpy as np
+
+    from uv_material_manager.model_checker import native_preview
+
+    _set_mode(stretch=True, orientation=True, checker=True, display_mode='MATERIAL')
+    try:
+        ctx.reset_scene()
+        obj = ctx.add_grid(x_segments=80, y_segments=60)
+        layer = obj.data.uv_layers.active
+        coords = np.empty(len(layer.uv) * 2, dtype=np.float32)
+        layer.uv.foreach_get('vector', coords)
+        layer.uv.foreach_set('vector', np.rint(coords * 4096) / 4096)
+        assert len(layer.uv) > 16384
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.mode_set(mode='EDIT')
+        native_preview.ensure_preview(obj, _prefs(), dirty=True)
+
+        bm = bmesh.from_edit_mesh(obj.data)
+        bm.faces.ensure_lookup_table()
+        uv = bm.loops.layers.uv.get(obj.data.uv_layers.active.name)
+        for face in bm.faces:
+            for loop in face.loops:
+                loop[uv].uv.x += 0.125
+        bm.normal_update()
+        bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+        with patch.object(native_preview, '_write_metrics') as write:
+            native_preview.ensure_preview(obj, _prefs(), dirty=True)
+            write.assert_not_called()
+
+        bm.faces[0].loops[0][uv].uv.y += 0.07
+        bm.normal_update()
+        bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+        with patch.object(diagnostic, '_object_face_stats', wraps=diagnostic._object_face_stats) as full:
+            native_preview.ensure_preview(obj, _prefs(), dirty=True)
+            full.assert_not_called()
+        snapshot = native_preview._mesh_snapshot(obj.data)
+        reference = SimpleNamespace(data=snapshot, matrix_world=obj.matrix_world)
+        stretch, flipped = diagnostic._object_face_stats(
+            reference, snapshot.uv_layers.active, _prefs(), stats_dirty=True, write_cache=False)
+        points = bm.verts.layers.float[native_preview.STRETCH]
+        corners = bm.loops.layers.float[native_preview.FLIPPED]
+        np.testing.assert_allclose(
+            [vert[points] for vert in bm.verts],
+            native_preview._point_stretch(snapshot, stretch), atol=1e-6, rtol=0)
+        np.testing.assert_array_equal(
+            [loop[corners] for face in bm.faces for loop in face.loops],
+            np.repeat(flipped, [len(polygon.vertices) for polygon in snapshot.polygons]))
+    finally:
+        if bpy.context.mode == 'EDIT_MESH':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        _set_mode()
+
+
 def test_full_refresh_leaves_no_attribute_when_disabled(ctx):
     _set_mode(stretch=True)
     obj = _prepare(ctx)
@@ -414,6 +534,64 @@ def test_full_refresh_leaves_no_attribute_when_disabled(ctx):
     diagnostic._ensure_preview(obj, _prefs(), force_update=True)
     assert not obj.data.get("_model_checker_display_attribute")
     assert obj.data.color_attributes.get("__ModelChecker_UVDisplay") is None
+
+
+def test_material_model_edits_reuse_unchanged_faces(ctx):
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import numpy as np
+
+    from uv_material_manager.model_checker import native_preview
+
+    _set_mode(stretch=True, orientation=True, checker=True, display_mode='MATERIAL')
+    try:
+        ctx.reset_scene()
+        obj = ctx.add_grid(x_segments=100, y_segments=90)
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.mode_set(mode='EDIT')
+        native_preview.ensure_preview(obj, _prefs(), dirty=True)
+        bm = bmesh.from_edit_mesh(obj.data)
+        bm.verts.ensure_lookup_table()
+        bm.faces.ensure_lookup_table()
+
+        def verify_update():
+            bm.normal_update()
+            bmesh.update_edit_mesh(obj.data)
+            with patch.object(diagnostic, '_object_face_stats', wraps=diagnostic._object_face_stats) as full:
+                native_preview.ensure_preview(obj, _prefs(), dirty=True)
+                full.assert_not_called()
+            snapshot = native_preview._mesh_snapshot(obj.data)
+            proxy = SimpleNamespace(data=snapshot, matrix_world=obj.matrix_world)
+            stretch, flipped = diagnostic._object_face_stats(
+                proxy, snapshot.uv_layers.active, _prefs(), stats_dirty=True, write_cache=False)
+            point_layer = bm.verts.layers.float[native_preview.STRETCH]
+            flip_layer = bm.loops.layers.float[native_preview.FLIPPED]
+            np.testing.assert_allclose(
+                [vert[point_layer] for vert in bm.verts],
+                native_preview._point_stretch(snapshot, stretch), atol=1e-6, rtol=0)
+            np.testing.assert_array_equal(
+                [loop[flip_layer] for face in bm.faces for loop in face.loops],
+                np.repeat(flipped, [len(poly.vertices) for poly in snapshot.polygons]))
+
+        for vert in bm.verts[:5000]:
+            vert.co.z += 0.125
+        verify_update()
+        bm.faces.ensure_lookup_table()
+        bmesh.ops.triangulate(bm, faces=[bm.faces[4920]])
+        bm.faces.ensure_lookup_table()
+        bmesh.ops.delete(bm, geom=[bm.faces[4921]], context='FACES_ONLY')
+        verify_update()
+        bm.faces.ensure_lookup_table()
+        extruded = bmesh.ops.extrude_discrete_faces(bm, faces=[bm.faces[4922]])['faces']
+        for vert in {vert for face in extruded for vert in face.verts}:
+            vert.co.z += 0.0625
+        verify_update()
+    finally:
+        if bpy.context.mode == 'EDIT_MESH':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        _set_mode()
 
 
 def test_stats_cache_is_reused_for_style_change(ctx):

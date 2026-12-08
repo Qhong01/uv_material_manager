@@ -154,23 +154,27 @@ def update_material_list_handler(scene=None, depsgraph=None):
     if not hasattr(context.scene, 'um_props'):
         return
     props = context.scene.um_props
+    managed_materials = {item.material for item in props.material_collection if item.material is not None}
     materials = set()
 
     # 若 depsgraph 存在更新，检查材质或着色器变动，主动触发缩略图后台重载
     if depsgraph:
+        refreshed = set()
         for update in depsgraph.updates:
             if isinstance(update.id, bpy.types.Material):
                 # Never start preview jobs on evaluated IDs or transient UV
                 # diagnostic shaders that can disappear on operator redo.
                 material = update.id.original or update.id
-                if _is_uv_preview_material(material):
+                if _is_uv_preview_material(material) or material in refreshed:
                     continue
+                refreshed.add(material)
                 try:
-                    if hasattr(material, 'preview_ensure'):
-                        prev = material.preview_ensure()
-                        if prev:
-                            prev.reload()
-                except Exception:
+                    preview = material.preview
+                    if preview is None and material in managed_materials:
+                        preview = material.preview_ensure()
+                    if preview is not None:
+                        preview.reload()
+                except (AttributeError, ReferenceError, RuntimeError):
                     pass
 
     # 优先收集选中物体的材质，若无多选则读取活动物体材质
@@ -186,14 +190,6 @@ def update_material_list_handler(scene=None, depsgraph=None):
 
     new_materials = sorted(materials, key=lambda x: x.name)
 
-    # 确保所有材质的 preview 都在后台渲染队列中并生成 icon_id
-    for mat in new_materials:
-        try:
-            if hasattr(mat, 'preview_ensure'):
-                mat.preview_ensure()
-        except Exception:
-            pass
-    
     curr_len = len(props.material_collection)
     need_update = (curr_len != len(new_materials))
     if not need_update:
@@ -207,6 +203,11 @@ def update_material_list_handler(scene=None, depsgraph=None):
         for mat in new_materials:
             item = props.material_collection.add()
             item.material = mat
+            if mat not in managed_materials and mat.preview is None:
+                try:
+                    mat.preview_ensure()
+                except (AttributeError, ReferenceError, RuntimeError):
+                    pass
 
 _material_enum_cache = []
 
@@ -244,24 +245,52 @@ def _update_source_mat_from_ptr(self, context):
                 pass
 
 # 注册函数
-def register():
-    bpy.utils.register_class(MaterialListItem)
-    bpy.utils.register_class(UMProperties)
+def _registered_addon_class(cls):
+    if getattr(cls, "is_registered", False):
+        return cls
+    for base in cls.__bases__:
+        for registered in base.__subclasses__():
+            if (registered.__name__ != cls.__name__
+                    or not getattr(registered, "is_registered", False)):
+                continue
+            if getattr(registered, "__module__", None) != cls.__module__:
+                raise RuntimeError(
+                    f"Blender 中已存在同名类 {cls.__name__}，但它不属于当前插件"
+                )
+            return registered
+    return None
 
-    bpy.types.Scene.um_props = PointerProperty(type=UMProperties)
-    bpy.types.Scene.um_source_mat_enum = EnumProperty(
-        items=get_scene_materials_items,
-        name="选择材质",
-        description="选择材质",
-        update=_update_source_mat_from_enum
-    )
-    bpy.types.Scene.um_source_material = PointerProperty(
-        type=bpy.types.Material,
-        name="选择材质",
-        description="选择材质",
-        update=_update_source_mat_from_ptr
-    )
-    bpy.types.Scene.uv_layout_active = BoolProperty(default=False)
+
+def _register_class_once(cls):
+    registered = _registered_addon_class(cls)
+    if registered is not None:
+        return registered
+    bpy.utils.register_class(cls)
+    return cls
+
+
+def register():
+    _register_class_once(MaterialListItem)
+    properties_cls = _register_class_once(UMProperties)
+
+    if not hasattr(bpy.types.Scene, 'um_props'):
+        bpy.types.Scene.um_props = PointerProperty(type=properties_cls)
+    if not hasattr(bpy.types.Scene, 'um_source_mat_enum'):
+        bpy.types.Scene.um_source_mat_enum = EnumProperty(
+            items=get_scene_materials_items,
+            name="选择材质",
+            description="选择材质",
+            update=_update_source_mat_from_enum
+        )
+    if not hasattr(bpy.types.Scene, 'um_source_material'):
+        bpy.types.Scene.um_source_material = PointerProperty(
+            type=bpy.types.Material,
+            name="选择材质",
+            description="选择材质",
+            update=_update_source_mat_from_ptr
+        )
+    if not hasattr(bpy.types.Scene, 'uv_layout_active'):
+        bpy.types.Scene.uv_layout_active = BoolProperty(default=False)
 
     if update_selected_material not in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.append(update_selected_material)
@@ -290,5 +319,9 @@ def unregister():
     if hasattr(bpy.types.Scene, 'um_props'):
         del bpy.types.Scene.um_props
 
-    bpy.utils.unregister_class(UMProperties)
-    bpy.utils.unregister_class(MaterialListItem)
+    properties_cls = _registered_addon_class(UMProperties)
+    if properties_cls is not None:
+        bpy.utils.unregister_class(properties_cls)
+    material_item_cls = _registered_addon_class(MaterialListItem)
+    if material_item_cls is not None:
+        bpy.utils.unregister_class(material_item_cls)
