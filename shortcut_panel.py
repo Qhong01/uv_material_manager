@@ -7,10 +7,12 @@ binding and a remove button.
 """
 
 import bpy
+import json
 from bpy.props import BoolProperty, StringProperty
 from bpy.types import Operator
 
 from . import workspace
+from .vertex_colors import COMMON_TOOL_ACTIONS
 
 
 # (label, keymap, operator, key, modifiers, operator properties)
@@ -50,10 +52,49 @@ GROUPS = {
          'F', {'ctrl': True, 'alt': True}, {}),
     ),
     'OTHER': (
-        ('拍平面', '3D View', 'mesh.flatten_face_by_three_vertices', 'NONE', {}, {}),
+        ('拍平面', 'Mesh', 'mesh.flatten_face_by_three_vertices', 'NONE', {}, {}),
         ('合并材质', 'Object Mode', 'object.ultra_material_combine', 'NONE', {}, {}),
         ('填充孔洞', 'Mesh', 'mesh.zhineng_fill_holes', 'NONE', {}, {}),
-        ('清理法线', 'Object Mode', 'custom.clear_normals', 'NONE', {}, {}),
+        ('清理法线（物体模式）', 'Object Mode', 'custom.clear_normals',
+         'NONE', {}, {}),
+        ('聚焦菜单', 'Window', 'wm.call_menu', 'NONE', {},
+         {'name': 'VIEW3D_MT_uvmm_focus_actions'}),
+        ('智能边操作菜单', 'Window', 'wm.call_menu', 'NONE', {},
+         {'name': 'VIEW3D_MT_uvmm_smart_edge_actions'}),
+        ('顶点色菜单', 'Window', 'wm.call_menu', 'NONE', {},
+         {'name': 'UVMM_MT_vertex_colors'}),
+        ('生成 Alpha 设置', 'Window', 'wm.call_panel', 'NONE', {},
+         {'name': 'VIEW3D_PT_UVMMAlphaSettings'}),
+        ('贴图自动连接设置', 'Window', 'wm.call_panel', 'NONE', {},
+         {'name': 'VIEW3D_PT_UVMMTextureAutoLinkSettings'}),
+        ('添加分屏菜单', 'Window', 'wm.call_menu', 'NONE', {},
+         {'name': 'WORKSPACE_MT_add_custom_layout_menu'}),
+        ('展开分屏配置', 'Window', 'wm.context_toggle', 'NONE', {},
+         {'data_path': 'scene.um_show_layout_settings'}),
+        ('清理法线（视口）', 'Window', 'wm.uvmm_common_tool_action',
+         'NONE', {}, {'action': 'CLEAR_NORMALS'}),
+        ('吸材质（3D 视图）', 'Window', 'wm.uvmm_common_tool_action',
+         'NONE', {}, {'action': 'PICK_MATERIAL'}),
+        ('填充顶点色', '3D View', 'view3d.uvmm_fill_vertex_color',
+         'NONE', {}, {}),
+        ('吸取顶点色', '3D View', 'view3d.uvmm_pick_vertex_color',
+         'NONE', {}, {}),
+        ('清理重复贴图', 'Window', 'wm.uvmm_common_tool_action',
+         'NONE', {}, {'action': 'CLEAN_DUPLICATE_IMAGES'}),
+        ('刷新全部贴图', 'Window', 'wm.uvmm_common_tool_action',
+         'NONE', {}, {'action': 'RELOAD_ALL_TEXTURES'}),
+        ('清理重复材质', 'Window', 'wm.uvmm_common_tool_action',
+         'NONE', {}, {'action': 'CLEAN_DUPLICATE_MATERIALS'}),
+        ('按名称合并材质', 'Window', 'wm.uvmm_common_tool_action',
+         'NONE', {}, {'action': 'MERGE_MATERIALS_BY_NAME'}),
+        ('生成 Alpha', 'Window', 'wm.uvmm_common_tool_action',
+         'NONE', {}, {'action': 'GENERATE_ALPHA'}),
+        ('贴图自动连接', 'Window', 'wm.uvmm_common_tool_action',
+         'NONE', {}, {'action': 'TOGGLE_AUTO_LINK_TEXTURES'}),
+        ('自动平滑 30°', '3D View', 'object.auto_smooth_pro', 'NONE', {}, {'angle': 30}),
+        ('自动平滑 60°', '3D View', 'object.auto_smooth_pro', 'NONE', {}, {'angle': 60}),
+        ('自动平滑 90°', '3D View', 'object.auto_smooth_pro', 'NONE', {}, {'angle': 90}),
+        ('自动平滑 180°', '3D View', 'object.auto_smooth_pro', 'NONE', {}, {'angle': 180}),
     ),
 }
 
@@ -101,6 +142,37 @@ def _matching_item(config, name, operator_id, properties):
                 and all(getattr(kmi.properties, key, None) == value
                         for key, value in properties.items())):
             return km, kmi
+    if operator_id in {'view3d.uvmm_common_tool_action', 'wm.uvmm_common_tool_action'}:
+        action = properties.get('action')
+        legacy_id = COMMON_TOOL_ACTIONS.get(action, (None,))[0]
+        legacy_properties = {
+            key: value for key, value in properties.items()
+            if key not in {'action', 'arguments_json'}
+        }
+        legacy_ids = ('view3d.uvmm_common_tool_action', legacy_id)
+        search_keymaps = [km]
+        if operator_id == 'wm.uvmm_common_tool_action':
+            other_name = '3D View' if name == 'Window' else 'Window'
+            other_km = _keymap(config, other_name)
+            if other_km is not None:
+                search_keymaps.append(other_km)
+        for search_km in search_keymaps:
+            for kmi in search_km.keymap_items:
+                if (kmi.idname in legacy_ids
+                        and all(getattr(kmi.properties, key, None) == value
+                                for key, value in legacy_properties.items())):
+                    return search_km, kmi
+    direct_actions = {
+        'view3d.uvmm_fill_vertex_color': 'FILL_VERTEX_COLOR',
+        'view3d.uvmm_pick_vertex_color': 'PICK_VERTEX_COLOR',
+    }
+    legacy_action = direct_actions.get(operator_id)
+    if legacy_action:
+        for kmi in km.keymap_items:
+            if (kmi.idname in {'view3d.uvmm_common_tool_action',
+                               'wm.uvmm_common_tool_action'}
+                    and getattr(kmi.properties, 'action', None) == legacy_action):
+                return km, kmi
     return km, None
 
 
@@ -114,9 +186,11 @@ def _preferences(context=None):
 
 def _spec_key(spec):
     _, name, operator_id, _, _, properties = spec
-    return '|'.join((name, operator_id,
+    key = '|'.join((name, operator_id,
                      properties.get('item_id', ''),
                      properties.get('name', '')))
+    extra = {k: v for k, v in properties.items() if k not in {'item_id', 'name'}}
+    return key + ('|' + json.dumps(extra, sort_keys=True) if extra else '')
 
 
 def _removed_keys(context=None):
@@ -333,6 +407,7 @@ def _draw_shortcut(layout, context, spec, level=2.0, layout_item=None,
             add.operator_id = operator_id
             add.item_id = properties.get('item_id', '')
             add.panel_name = properties.get('name', '')
+            add.properties_json = json.dumps(properties)
             add.key = key
             add.ctrl = bool(modifiers.get('ctrl'))
             add.shift = bool(modifiers.get('shift'))
@@ -349,6 +424,7 @@ def _draw_shortcut(layout, context, spec, level=2.0, layout_item=None,
         op.operator_id = operator_id
         op.item_id = properties.get('item_id', '')
         op.panel_name = properties.get('name', '')
+        op.properties_json = json.dumps(properties)
         op.key = key
         op.ctrl = bool(modifiers.get('ctrl'))
         op.shift = bool(modifiers.get('shift'))
@@ -389,6 +465,7 @@ def _draw_shortcut(layout, context, spec, level=2.0, layout_item=None,
     remove.operator_id = operator_id
     remove.item_id = properties.get('item_id', '')
     remove.panel_name = properties.get('name', '')
+    remove.properties_json = json.dumps(properties)
     right.separator(factor=0.4)
 
     if not kmi.show_expanded:
@@ -450,6 +527,7 @@ class UVMM_OT_AddShortcut(Operator):
     operator_id: StringProperty()
     item_id: StringProperty()
     panel_name: StringProperty()
+    properties_json: StringProperty(default='{}')
     key: StringProperty(default='NONE')
     ctrl: BoolProperty()
     shift: BoolProperty()
@@ -457,7 +535,7 @@ class UVMM_OT_AddShortcut(Operator):
     oskey: BoolProperty()
 
     def execute(self, context):
-        properties = {}
+        properties = json.loads(self.properties_json)
         if self.item_id:
             properties['item_id'] = self.item_id
         if self.panel_name:
@@ -482,9 +560,10 @@ class UVMM_OT_RemoveShortcut(Operator):
     operator_id: StringProperty()
     item_id: StringProperty()
     panel_name: StringProperty()
+    properties_json: StringProperty(default='{}')
 
     def execute(self, context):
-        properties = {}
+        properties = json.loads(self.properties_json)
         if self.item_id:
             properties['item_id'] = self.item_id
         if self.panel_name:
@@ -516,7 +595,7 @@ def draw_shortcut_preferences(layout, context):
         ('uvmm_shortcuts_model', '建模与选择', GROUPS['MODEL']),
         ('uvmm_shortcuts_focus', '聚焦与隐藏', GROUPS['FOCUS']),
         ('uvmm_shortcuts_split', '分屏', None),
-        ('uvmm_shortcuts_other', '其他工具（未设默认）', GROUPS['OTHER']),
+        ('uvmm_shortcuts_other', '常用工具与设置', GROUPS['OTHER']),
     )
     for panel_id, title, specs in groups:
         header, body = layout.panel(panel_id, default_closed=True)
@@ -565,6 +644,7 @@ def _initialize_shortcuts():
     # previous load make _ensure_item skip defaults that are about to be
     # dropped by the update below.
     wm.keyconfigs.update()
+    _remove_unassigned_addon_items(wm)
     for group in GROUPS.values():
         for spec in group:
             if spec[2] not in EXISTING_IDS:
@@ -572,6 +652,32 @@ def _initialize_shortcuts():
     _ensure_layout_items(wm, workspace.load_json_config(), use_user_keymap=True)
     wm.keyconfigs.update()
     return None
+
+
+def _remove_unassigned_addon_items(wm):
+    """Remove add-on-owned NONE placeholders so native RMB can offer Assign."""
+    config = wm.keyconfigs.addon
+    if config is None:
+        return
+    for group in GROUPS.values():
+        for spec in group:
+            if spec[3] != 'NONE':
+                continue
+            name, operator_id, properties = spec[1], spec[2], spec[5]
+            km = config.keymaps.get(name)
+            if km is None:
+                continue
+            for kmi in list(km.keymap_items):
+                if (kmi.idname == operator_id and kmi.type == 'NONE'
+                        and all(getattr(kmi.properties, key, None) == value
+                                for key, value in properties.items())):
+                    km.keymap_items.remove(kmi)
+    legacy_km = config.keymaps.get('3D View')
+    if legacy_km is not None:
+        for kmi in list(legacy_km.keymap_items):
+            if (kmi.idname == 'view3d.uvmm_common_tool_action'
+                    and kmi.type == 'NONE'):
+                legacy_km.keymap_items.remove(kmi)
 
 
 def register():
@@ -610,3 +716,4 @@ def unregister():
             bpy.utils.unregister_class(cls)
         except RuntimeError:
             pass
+

@@ -4,6 +4,7 @@ from bpy.types import Operator, Panel
 from bpy.props import FloatProperty
 from .modifier_manager import draw_status_tooltip
 from .uv_manager import get_uv_layer_list_source
+from .vertex_colors import common_tool_operator
 
 # 清除法线功能
 class CUSTOM_OT_ClearNormals(Operator):
@@ -123,6 +124,7 @@ class VIEW3D_PT_UltimateManager(Panel):
         
         # 0. 常用建模、大纲与着色工具栏 (第一排：拍平面、合并材质、填充孔洞、大纲视图、清理法线、着色菜单)
         tools_row = layout.row(align=True)
+        tools_row.operator_context = 'INVOKE_REGION_WIN'
         tools_row.operator("mesh.flatten_face_by_three_vertices", text="拍平面", icon='SNAP_FACE')
         tools_row.operator("object.ultra_material_combine", text="合并材质", icon='NODETREE')
         tools_row.operator("mesh.zhineng_fill_holes", text="填充孔洞", icon='SELECT_DIFFERENCE')
@@ -133,53 +135,71 @@ class VIEW3D_PT_UltimateManager(Panel):
         else:
             tools_row.operator("view3d.toggle_outliner", text="大纲视图", icon='OUTLINER')
 
-        tools_row.operator("custom.clear_normals", icon='NORMALS_FACE', text="清理法线")
+        common_tool_operator(tools_row, 'CLEAR_NORMALS',
+                             icon='NORMALS_FACE', text="清理法线")
         shading_op = tools_row.operator("wm.call_panel", text="着色", icon='SHADING_SOLID')
         shading_op.name = "VIEW3D_PT_QuickShadingPopover"
 
         # 第二排建模与选择工具栏
         tools_row2 = layout.row(align=True)
+        tools_row2.operator_context = 'INVOKE_REGION_WIN'
         tools_row2.operator("mesh.smart_loop_select", text="智能环选", icon='MOD_EDGESPLIT')
         tools_row2.operator("view3d.open_rotate_90_menu", text="90°旋转", icon='DRIVER_ROTATIONAL_DIFFERENCE')
         tools_row2.operator("mesh.select_face_ring_region", text="圈内选面", icon='FACESEL')
-        tools_row2.operator("material.pick_material_for_selected_faces", text="吸材质", icon='EYEDROPPER')
-        # These actions are invoked from the sidebar but their shortcuts live
-        # in the 3D View window keymap. Match that region so Blender's native
-        # Change/Remove Shortcut lookup can find the assigned keymap item.
-        tools_row2.operator_context = 'INVOKE_REGION_WIN'
+        common_tool_operator(tools_row2, 'PICK_MATERIAL',
+                             text="吸材质", icon='EYEDROPPER')
         tools_row2.operator("mesh.edge_rail_rotate", text="滑动旋转", icon='DRIVER_ROTATIONAL_DIFFERENCE')
         tools_row2.operator("object.quick_mirror_gesture", text="快速镜像", icon='MOD_MIRROR')
 
         focus_row = layout.row(align=True)
-        focus_row.menu("VIEW3D_MT_uvmm_focus_actions", text="聚焦", icon='VIEWZOOM')
-        # Invoke in the 3D View window region so Blender's native right-click
-        # Assign/Change/Remove Shortcut actions target the same keymap context.
         focus_row.operator_context = 'INVOKE_REGION_WIN'
+        focus_menu = focus_row.operator("wm.call_menu", text="聚焦", icon='VIEWZOOM')
+        focus_menu.name = "VIEW3D_MT_uvmm_focus_actions"
         focus_row.operator("mesh.uvmm_smart_vertex", text="智能顶点", icon='VERTEXSEL')
         focus_row.operator("mesh.uvmm_smart_edge", text="智能边", icon='EDGESEL')
-        focus_row.menu("VIEW3D_MT_uvmm_smart_edge_actions", text="", icon='DOWNARROW_HLT')
-        focus_row.operator("uvmm.clean_duplicate_images", text="", icon='IMAGE_DATA')
-        focus_row.operator("material.reload_all_textures", text="", icon='FILE_REFRESH')
-        focus_row.operator("uvmm.clean_duplicate_materials", text="", icon='BRUSH_DATA')
-        focus_row.operator("uvmm.merge_materials_by_name", text="", icon='SORTALPHA')
+        smart_edge_menu = focus_row.operator(
+            "wm.call_menu", text="", icon='DOWNARROW_HLT')
+        smart_edge_menu.name = "VIEW3D_MT_uvmm_smart_edge_actions"
+        common_tool_operator(focus_row, 'CLEAN_DUPLICATE_IMAGES',
+                             text="", icon='IMAGE_DATA')
+        common_tool_operator(focus_row, 'RELOAD_ALL_TEXTURES',
+                             text="", icon='FILE_REFRESH')
+        common_tool_operator(focus_row, 'CLEAN_DUPLICATE_MATERIALS',
+                             text="", icon='BRUSH_DATA')
+        common_tool_operator(focus_row, 'MERGE_MATERIALS_BY_NAME',
+                             text="", icon='SORTALPHA')
 
         alpha_row = layout.row(align=True)
-        alpha_row.operator("uvmm.generate_alpha", text="生成 Alpha", icon='IMAGE_DATA')
-        alpha_row.popover(panel="VIEW3D_PT_UVMMAlphaSettings", text="", icon='PREFERENCES')
+        alpha_row.operator_context = 'INVOKE_REGION_WIN'
+        common_tool_operator(alpha_row, 'GENERATE_ALPHA',
+                             text="生成 Alpha", icon='IMAGE_DATA')
+        alpha_settings = alpha_row.operator(
+            "wm.call_panel", text="", icon='PREFERENCES')
+        alpha_settings.name = "VIEW3D_PT_UVMMAlphaSettings"
         addon = context.preferences.addons.get(__package__)
         if addon is not None:
-            alpha_row.prop(addon.preferences, "auto_link_textures", toggle=True)
-            alpha_row.popover(panel="VIEW3D_PT_UVMMTextureAutoLinkSettings", text="", icon='PREFERENCES')
+            common_tool_operator(
+                alpha_row, 'TOGGLE_AUTO_LINK_TEXTURES', text="贴图自动连接",
+                depress=addon.preferences.auto_link_textures)
+            auto_link_settings = alpha_row.operator(
+                "wm.call_panel", text="", icon='PREFERENCES')
+            auto_link_settings.name = "VIEW3D_PT_UVMMTextureAutoLinkSettings"
+        vertex_color_menu = alpha_row.operator(
+            "wm.call_menu", text="顶点色", icon='VPAINT_HLT')
+        vertex_color_menu.name = "UVMM_MT_vertex_colors"
 
         # 1. 动态自定义分屏工具栏 (第三排：只放分屏功能按键，右侧保留配置齿轮)
         from .workspace import get_editor_icon
 
         top_row = layout.row(align=True)
+        top_row.operator_context = 'INVOKE_REGION_WIN'
         active_id = getattr(context.window_manager, "um_active_layout_id", "")
         custom_layouts = getattr(context.scene, "um_custom_layouts", [])
 
         if len(custom_layouts) == 0:
-            top_row.menu("WORKSPACE_MT_add_custom_layout_menu", text="添加分屏视图", icon='ADD')
+            add_layout = top_row.operator(
+                "wm.call_menu", text="添加分屏视图", icon='ADD')
+            add_layout.name = "WORKSPACE_MT_add_custom_layout_menu"
         else:
             for idx, item in enumerate(custom_layouts):
                 is_active = (active_id == item.id)
@@ -197,14 +217,20 @@ class VIEW3D_PT_UltimateManager(Panel):
                     btn.editor_type = item.editor_type
                     btn.index = idx
 
-        top_row.prop(context.scene, "um_show_layout_settings", text="", icon='PREFERENCES' if not context.scene.um_show_layout_settings else 'DOWNARROW_HLT')
+        toggle_layout_settings = top_row.operator(
+            "wm.context_toggle", text="",
+            icon='PREFERENCES' if not context.scene.um_show_layout_settings else 'DOWNARROW_HLT',
+            depress=context.scene.um_show_layout_settings)
+        toggle_layout_settings.data_path = "scene.um_show_layout_settings"
 
         # 2. 分屏视图管理配置展开面板 (单行紧凑模式：名称 + 方位 + 占比 + 删除)
         if getattr(context.scene, "um_show_layout_settings", False):
             cfg_box = layout.box()
             cfg_hdr = cfg_box.row(align=True)
             cfg_hdr.label(text="自定义分屏视图管理器", icon='PREFERENCES')
-            cfg_hdr.menu("WORKSPACE_MT_add_custom_layout_menu", text="添加新项", icon='ADD')
+            add_layout = cfg_hdr.operator(
+                "wm.call_menu", text="添加新项", icon='ADD')
+            add_layout.name = "WORKSPACE_MT_add_custom_layout_menu"
 
             if len(custom_layouts) == 0:
                 cfg_box.label(text="暂未添加任何分屏视图，点击右上角「添加新项」开始配置", icon='INFO')
@@ -614,3 +640,4 @@ def unregister():
     bpy.utils.unregister_class(VIEW3D_PT_UltimateManager)
     bpy.utils.unregister_class(OBJECT_OT_AutoSmooth)
     bpy.utils.unregister_class(CUSTOM_OT_ClearNormals)
+

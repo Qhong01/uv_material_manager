@@ -98,6 +98,10 @@ if "modeling_tools" in locals():
         importlib.reload(texture_auto_link)
     else:
         from . import texture_auto_link
+    if "vertex_colors" in locals():
+        importlib.reload(vertex_colors)
+    else:
+        from . import vertex_colors
 else:
     from . import workspace
     from . import utils
@@ -120,6 +124,7 @@ else:
     from . import modeling_tools
     from . import alpha_generator
     from . import texture_auto_link
+    from . import vertex_colors
 
 from .material_manager import MaterialTemplateManager
 
@@ -279,6 +284,7 @@ def register():
     uv_bounds_checker.register()
     alpha_generator.register()
     texture_auto_link.register()
+    vertex_colors.register()
     ui.register()
     shading_manager.register()
     modeling_tools.register()
@@ -294,6 +300,7 @@ def unregister():
     model_checker.unregister()
     shading_manager.unregister()
     ui.unregister()
+    vertex_colors.unregister()
     texture_auto_link.unregister()
     alpha_generator.unregister()
     uv_bounds_checker.unregister()
@@ -317,3 +324,4 @@ if __name__ == "__main__":
 
 if _restore_addon_after_module_reload:
     register()
+
