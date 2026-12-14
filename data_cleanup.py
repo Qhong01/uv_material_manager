@@ -960,6 +960,40 @@ def _remove_zero_user_orphan(id_collection, target_id, name):
     return True
 
 
+def _rename_id_block(id_block, id_collection, new_name, force_swap=True):
+    """Rename an ID block. When force_swap=True, match Blender's manual UI rename
+    by pushing any external blocker aside so this block receives exact new_name."""
+    if not force_swap:
+        id_block.name = new_name
+        return
+
+    if id_collection is not None:
+        _remove_zero_user_orphan(id_collection, id_block, new_name)
+
+    if hasattr(id_block, 'rename'):
+        try:
+            id_block.rename(new_name, mode='ALWAYS')
+            if id_block.name == new_name:
+                return
+        except Exception:
+            pass
+
+    if id_collection is not None:
+        blocker = id_collection.get((new_name, None))
+        if (
+            blocker is not None
+            and blocker != id_block
+            and blocker.library is None
+            and _is_id_editable(blocker)
+        ):
+            blocker.name = f'{new_name}__uvmm_swap__'
+            id_block.name = new_name
+            blocker.name = new_name
+            return
+
+    id_block.name = new_name
+
+
 def execute_batch_rename(context, state):
     """Apply the configured batch rename pipeline to target objects (and optionally datablocks)."""
     targets = _collect_scope_objects(context, state.scope)
@@ -970,6 +1004,8 @@ def execute_batch_rename(context, state):
     renamed_data = 0
     skipped_invalid = 0
 
+    planned_objects = []
+    claimed_object_names = set()
     for obj in targets:
         if not _is_id_editable(obj):
             continue
@@ -977,18 +1013,25 @@ def execute_batch_rename(context, state):
         new_name, is_invalid = apply_batch_rename_rules(old_name, rules)
         if is_invalid:
             skipped_invalid += 1
+            claimed_object_names.add(old_name)
             continue
         if new_name == old_name:
+            claimed_object_names.add(old_name)
             continue
+        planned_objects.append((obj, old_name, new_name))
+
+    for obj, old_name, new_name in planned_objects:
         matched_objects += 1
-        obj.name = new_name
-        if obj.name != new_name and _remove_zero_user_orphan(bpy.data.objects, obj, new_name):
-            obj.name = new_name
+        force_swap = new_name not in claimed_object_names
+        _rename_id_block(obj, bpy.data.objects, new_name, force_swap=force_swap)
+        claimed_object_names.add(obj.name)
         if obj.name != old_name:
             renamed_objects += 1
 
     if state.clean_data_names:
         processed_data = set()
+        planned_data = []
+        claimed_data_names = {}
         for obj in targets:
             data = obj.data
             if data is None or data.library is not None or not _is_id_editable(data):
@@ -998,17 +1041,21 @@ def execute_batch_rename(context, state):
                 continue
             processed_data.add(pointer)
 
+            data_collection = _data_collection_for_object(obj)
+            col_key = obj.type
+            claimed_set = claimed_data_names.setdefault(col_key, set())
             old_data_name = data.name
             new_data_name, is_invalid = apply_batch_rename_rules(old_data_name, rules)
             if is_invalid or new_data_name == old_data_name:
+                claimed_set.add(old_data_name)
                 continue
-            data.name = new_data_name
-            if data.name != new_data_name:
-                data_collection = _data_collection_for_object(obj)
-                if data_collection is not None and _remove_zero_user_orphan(
-                    data_collection, data, new_data_name
-                ):
-                    data.name = new_data_name
+            planned_data.append((data, data_collection, col_key, old_data_name, new_data_name))
+
+        for data, data_collection, col_key, old_data_name, new_data_name in planned_data:
+            claimed_set = claimed_data_names[col_key]
+            force_swap = new_data_name not in claimed_set
+            _rename_id_block(data, data_collection, new_data_name, force_swap=force_swap)
+            claimed_set.add(data.name)
             if data.name != old_data_name:
                 renamed_data += 1
 
@@ -1154,7 +1201,7 @@ class UVMM_OT_CleanObjectSuffixes(Operator):
     bl_idname = 'uvmm.clean_object_suffixes'
     bl_label = '批量重命名'
     bl_description = '类 UE5 批量重命名器：支持叠加移除前缀、移除后缀，并实时左右对比修改前后名称'
-    bl_options = {'REGISTER', 'UNDO'}
+    bl_options = {'UNDO'}
 
     def invoke(self, context, event):
         state = context.window_manager.uvmm_batch_renamer
