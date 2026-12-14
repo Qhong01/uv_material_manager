@@ -262,7 +262,7 @@ class UVMM_OT_CommonToolAction(bpy.types.Operator):
     bl_idname = 'wm.uvmm_common_tool_action'
     bl_label = 'UV 工具'
     bl_description = '执行常用工具；可通过 Blender 原生右键菜单设置快捷键'
-    bl_options = {'INTERNAL'}
+    bl_options = {'REGISTER'}
 
     action: EnumProperty(items=_COMMON_TOOL_ACTION_ITEMS, options={'HIDDEN'})
     arguments_json: StringProperty(default='{}', options={'HIDDEN'})
@@ -282,7 +282,7 @@ class UVMM_OT_LegacyCommonToolAction(bpy.types.Operator):
     """Keep shortcut bindings created before the Window-map proxy was added."""
     bl_idname = 'view3d.uvmm_common_tool_action'
     bl_label = 'UV 工具（旧快捷键兼容）'
-    bl_options = {'INTERNAL'}
+    bl_options = {'REGISTER'}
 
     action: EnumProperty(items=_COMMON_TOOL_ACTION_ITEMS, options={'HIDDEN'})
     arguments_json: StringProperty(default='{}', options={'HIDDEN'})

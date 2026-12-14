@@ -730,7 +730,11 @@ _OBJECT_DATA_COLLECTIONS = {
     'POINTCLOUD': 'pointclouds',
 }
 
-_NUMBERED_SUFFIX_RE = re.compile(r'(?:\.[0-9]{3,})+$')
+_NUMBERED_SUFFIX_RE = re.compile(r'(?:\.[0-9]{3,})+\s*$')
+
+
+def _is_id_editable(id_block):
+    return bool(getattr(id_block, 'is_editable', id_block.library is None))
 
 
 def _live_scene_collections():
@@ -764,25 +768,31 @@ def _collect_dead_collections(live_collections):
 
 
 def _collect_dead_objects(live_scene_objects, dead_collections):
-    """Return unreferenced objects not in any scene (including those in dead collections)."""
+    """Return unreferenced objects not in any scene (including dead hierarchies/collections)."""
     candidates = {
         obj for obj in bpy.data.objects
         if (
             obj not in live_scene_objects
             and obj.library is None
-            and obj.is_editable
+            and _is_id_editable(obj)
             and not obj.use_fake_user
         )
     }
     if not candidates:
         return set()
     obj_refs = bpy.data.user_map(subset=candidates)
-    dead = set()
-    for obj in candidates:
-        refs = obj_refs.get(obj, set())
-        if all(ref is obj or ref in dead_collections for ref in refs):
-            dead.add(obj)
-    return dead
+    changed = True
+    while changed:
+        changed = False
+        for obj in list(candidates):
+            refs = obj_refs.get(obj, set())
+            if any(
+                ref is not obj and ref not in candidates and ref not in dead_collections
+                for ref in refs
+            ):
+                candidates.remove(obj)
+                changed = True
+    return candidates
 
 
 def _data_collection_for_object(obj):
@@ -798,7 +808,7 @@ def _remove_dead_data_blocker(data_collection, target_data, base_name):
         blocker is None
         or blocker == target_data
         or blocker.library is not None
-        or not blocker.is_editable
+        or not _is_id_editable(blocker)
         or blocker.users != 0
         or blocker.use_fake_user
     ):
@@ -813,7 +823,7 @@ def _remove_dead_data_blocker(data_collection, target_data, base_name):
 def _purge_unused_orphan_meshes():
     candidates = {
         mesh for mesh in bpy.data.meshes
-        if mesh.library is None and mesh.is_editable and mesh.users == 0 and not mesh.use_fake_user
+        if mesh.library is None and _is_id_editable(mesh) and mesh.users == 0 and not mesh.use_fake_user
     }
     if not candidates:
         return 0
@@ -826,6 +836,22 @@ def _purge_unused_orphan_meshes():
         bpy.data.meshes.remove(mesh)
         removed += 1
     return removed
+
+
+def _describe_blocker(blocker, current_scene_objects):
+    if blocker in current_scene_objects:
+        hidden_tag = ''
+        try:
+            if blocker.hide_viewport or blocker.hide_get():
+                hidden_tag = '、已隐藏'
+        except RuntimeError:
+            hidden_tag = '、未在当前视图层'
+        return f'当前场景({blocker.type}{hidden_tag})'
+    if blocker.library is not None:
+        return '外部链接库'
+    if blocker.use_fake_user:
+        return f'伪用户保护({blocker.type})'
+    return f'其他场景或数据引用({blocker.type})'
 
 
 def clean_object_name_suffixes(
@@ -866,7 +892,7 @@ def clean_object_name_suffixes(
         base_name = original_name[:match.start()]
         if not base_name:
             continue
-        if not obj.is_editable:
+        if not _is_id_editable(obj):
             skipped_objects += 1
             if len(name_conflicts) < 3:
                 name_conflicts.append(f'{original_name}（物体只读）')
@@ -888,7 +914,7 @@ def clean_object_name_suffixes(
         if blocker is not None:
             skipped_objects += 1
             if len(name_conflicts) < 3:
-                where = '当前场景' if blocker in current_scene_objects else '其他场景或引用'
+                where = _describe_blocker(blocker, current_scene_objects)
                 name_conflicts.append(f'{original_name}（原名 {base_name} 已被{where}占用）')
             continue
 
@@ -912,7 +938,7 @@ def clean_object_name_suffixes(
         processed_data = set()
         for obj in targets:
             data = obj.data
-            if data is None or data.library is not None or not data.is_editable:
+            if data is None or data.library is not None or not _is_id_editable(data):
                 continue
             pointer = data.as_pointer()
             if pointer in processed_data:
@@ -948,6 +974,7 @@ def clean_object_name_suffixes(
         removed_data_blockers += _purge_unused_orphan_meshes()
 
     return {
+        'checked_objects': len(targets),
         'renamed_objects': renamed_objects,
         'renamed_data': renamed_data,
         'skipped_objects': skipped_objects,
@@ -1002,6 +1029,20 @@ class UVMM_OT_CleanObjectSuffixes(Operator):
             clean_data_names=self.clean_data_names,
             purge_orphans=self.purge_orphans,
         )
+        if (
+            result['renamed_objects'] == 0
+            and result['renamed_data'] == 0
+            and result['removed_object_blockers'] == 0
+            and result['removed_data_blockers'] == 0
+            and result['skipped_objects'] == 0
+        ):
+            scope = '所选物体' if self.selected_only else '当前场景'
+            self.report(
+                {'INFO'},
+                f"清理模型后缀：{scope}未发现可清理的 .001 等数字后缀（共检查 {result['checked_objects']} 个物体）",
+            )
+            return {'FINISHED'}
+
         summary = (
             f"清理模型后缀完成：修正物体名 {result['renamed_objects']} 个、"
             f"数据块名 {result['renamed_data']} 个，"
@@ -1009,10 +1050,11 @@ class UVMM_OT_CleanObjectSuffixes(Operator):
             f"孤立网格 {result['removed_data_blockers']} 个"
         )
         if result['skipped_objects']:
-            summary += f"，跳过同名冲突或只读物体 {result['skipped_objects']} 个"
+            summary += f"，跳过冲突或只读物体 {result['skipped_objects']} 个"
         if result['name_conflicts']:
             summary += '：' + '；'.join(result['name_conflicts'])
-        self.report({'INFO'}, summary)
+        report_level = {'WARNING'} if result['renamed_objects'] == 0 and result['skipped_objects'] > 0 else {'INFO'}
+        self.report(report_level, summary)
         return {'FINISHED'}
 
 
