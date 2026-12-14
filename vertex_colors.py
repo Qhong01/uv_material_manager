@@ -223,7 +223,7 @@ COMMON_TOOL_ACTIONS = {
     'CLEAN_DUPLICATE_IMAGES': ('uvmm.clean_duplicate_images', '清理重复贴图'),
     'RELOAD_ALL_TEXTURES': ('material.reload_all_textures', '刷新全部贴图'),
     'CLEAN_DUPLICATE_MATERIALS': ('uvmm.clean_duplicate_materials', '清理重复材质'),
-    'CLEAN_OBJECT_SUFFIXES': ('uvmm.clean_object_suffixes', '清理模型后缀'),
+    'CLEAN_OBJECT_SUFFIXES': ('uvmm.clean_object_suffixes', '批量重命名'),
     'MERGE_MATERIALS_BY_NAME': ('uvmm.merge_materials_by_name', '按名称合并材质'),
     'GENERATE_ALPHA': ('uvmm.generate_alpha', '生成 Alpha'),
     'TOGGLE_AUTO_LINK_TEXTURES': ('uvmm.toggle_auto_link_textures', '贴图自动连接'),

@@ -238,13 +238,52 @@ def get_safe_window_and_screen(context):
         if len(bpy.data.window_managers[0].windows) > 0:
             window = bpy.data.window_managers[0].windows[0]
 
-    screen = getattr(context, "screen", None)
-    if not screen and window:
-        screen = window.screen
+    screen = getattr(window, "screen", None) if window else None
+    if not screen:
+        screen = getattr(context, "screen", None)
     if not screen and hasattr(bpy.data, "screens") and len(bpy.data.screens) > 0:
         screen = bpy.data.screens[0]
 
     return window, screen
+
+
+def exit_fullscreen_area(context):
+    """Exit maximized/fullscreen area cleanly so headers, panels, and UI bars are restored."""
+    window, screen = get_safe_window_and_screen(context)
+    if not window or not screen or not getattr(screen, 'show_fullscreen', False):
+        return False
+
+    fs_area = None
+    ctx_area = getattr(context, 'area', None)
+    if ctx_area is not None:
+        try:
+            if ctx_area in list(screen.areas):
+                fs_area = ctx_area
+        except ReferenceError:
+            pass
+    if fs_area is None and screen.areas:
+        fs_area = screen.areas[0]
+
+    override_kwargs = {'window': window, 'screen': screen}
+    if fs_area is not None:
+        override_kwargs['area'] = fs_area
+
+    # screen_full_area(use_hide_panels=True) exits both Ctrl+Alt+Space (fullscreen)
+    # and Ctrl+Space (maximized) while restoring hidden headers, panels and toolbars.
+    for op_call in (
+        lambda: bpy.ops.screen.screen_full_area('EXEC_DEFAULT', use_hide_panels=True),
+        lambda: bpy.ops.screen.screen_full_area('EXEC_DEFAULT', use_hide_panels=False),
+        lambda: bpy.ops.screen.back_to_previous('EXEC_DEFAULT'),
+    ):
+        if not getattr(window.screen, 'show_fullscreen', False):
+            break
+        try:
+            with context.temp_override(**override_kwargs):
+                op_call()
+        except Exception:
+            pass
+
+    return not getattr(window.screen, 'show_fullscreen', False)
 
 
 def find_area_by_pointer(screen, area_ptr):
@@ -876,15 +915,16 @@ def execute_toggle_layout(self_op, context, item_id="", item_name="", editor_typ
             self_op.report({'ERROR'}, "未找到可用窗口")
         return {'CANCELLED'}
 
-    # 自动处理区域最大化 (全屏) 状态：退回正常模式并重新获取上下文
+    # 自动处理区域最大化 (全屏) 状态：先完整退出最大化/全屏并恢复视口显示项，再重新获取上下文
     did_un_fullscreen = False
     if getattr(screen, 'show_fullscreen', False):
-        try:
-            bpy.ops.screen.back_to_previous('EXEC_DEFAULT')
+        if exit_fullscreen_area(context):
             window, screen = get_safe_window_and_screen(context)
             did_un_fullscreen = True
-        except Exception:
-            pass
+        else:
+            if self_op:
+                self_op.report({'WARNING'}, "无法退出当前最大化/全屏状态")
+            return {'CANCELLED'}
 
     custom_layouts = getattr(scene, "um_custom_layouts", [])
     if len(custom_layouts) == 0:
@@ -1026,6 +1066,9 @@ def execute_toggle_layout(self_op, context, item_id="", item_name="", editor_typ
 
     direction = target_item.direction
     ratio = max(0.15, min(0.85, target_item.ratio))
+    target_id = target_item.id
+    target_name = target_item.name
+    target_editor_type = target_item.editor_type
 
     if direction in {'LEFT', 'RIGHT'}:
         split_dir = 'VERTICAL'
@@ -1034,12 +1077,19 @@ def execute_toggle_layout(self_op, context, item_id="", item_name="", editor_typ
         split_dir = 'HORIZONTAL'
         factor = ratio if direction == 'BOTTOM' else (1.0 - ratio)
 
+    def safe_report(level, msg):
+        if self_op and not did_un_fullscreen:
+            try:
+                self_op.report(level, msg)
+            except ReferenceError:
+                pass
+
     def perform_split_and_setup():
         try:
             # 重新获取最新的安全上下文，防止定时器执行时原指针失效
             cur_window, cur_screen = get_safe_window_and_screen(bpy.context)
             if not cur_screen:
-                return
+                return None
             if did_un_fullscreen and getattr(cur_screen, 'show_fullscreen', False):
                 return 0.02
 
@@ -1049,9 +1099,8 @@ def execute_toggle_layout(self_op, context, item_id="", item_name="", editor_typ
                 cur_area = max(view3d_areas, key=lambda a: a.width * a.height)
                 
             if not cur_area:
-                if self_op:
-                    self_op.report({'ERROR'}, "未找到 3D 视图以执行分屏操作")
-                return
+                safe_report({'ERROR'}, "未找到 3D 视图以执行分屏操作")
+                return None
 
             areas_before = list(cur_screen.areas)
             with bpy.context.temp_override(
@@ -1081,23 +1130,23 @@ def execute_toggle_layout(self_op, context, item_id="", item_name="", editor_typ
                 main_3d_area = top_a if direction == 'BOTTOM' else bottom_a
 
             main_3d_area.type = 'VIEW_3D'
-            configure_area_space(secondary_area, target_item.editor_type)
-            restore_area_sidebar_state(bpy.context, secondary_area, target_item.id, target_item.editor_type)
+            configure_area_space(secondary_area, target_editor_type)
+            restore_area_sidebar_state(bpy.context, secondary_area, target_id, target_editor_type)
             if main_3d_cat or main_3d_show_ui is not None:
                 restore_view3d_sidebar_state(bpy.context, main_3d_area, main_3d_cat, main_3d_show_ui)
 
-            wm.um_active_layout_id = target_item.id
-            wm.um_secondary_area_ptr = hex(secondary_area.as_pointer())
-            wm.um_secondary_direction = direction
+            cur_wm = bpy.context.window_manager
+            cur_wm.um_active_layout_id = target_id
+            cur_wm.um_secondary_area_ptr = hex(secondary_area.as_pointer())
+            cur_wm.um_secondary_direction = direction
 
             secondary_area.tag_redraw()
             main_3d_area.tag_redraw()
 
-            if self_op:
-                self_op.report({'INFO'}, f"{target_item.name} 已打开")
+            safe_report({'INFO'}, f"{target_name} 已打开")
         except Exception as e:
-            if self_op:
-                self_op.report({'ERROR'}, f"分屏失败: {str(e)}")
+            safe_report({'ERROR'}, f"分屏失败: {str(e)}")
+        return None
 
     if did_un_fullscreen:
         # 如果刚退出了全屏，主屏幕的布局需要在下一帧才能完全更新和允许被分割，必须延迟执行

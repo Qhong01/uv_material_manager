@@ -85,7 +85,7 @@ GROUPS = {
          'NONE', {}, {'action': 'RELOAD_ALL_TEXTURES'}),
         ('清理重复材质', 'Window', 'wm.uvmm_common_tool_action',
          'NONE', {}, {'action': 'CLEAN_DUPLICATE_MATERIALS'}),
-        ('清理模型后缀', '3D View', 'uvmm.clean_object_suffixes',
+        ('批量重命名', '3D View', 'uvmm.clean_object_suffixes',
          'NONE', {}, {}),
         ('按名称合并材质', 'Window', 'wm.uvmm_common_tool_action',
          'NONE', {}, {'action': 'MERGE_MATERIALS_BY_NAME'}),

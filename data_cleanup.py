@@ -8,9 +8,16 @@ from collections import Counter
 from math import isclose
 import re
 import bpy
-from bpy.props import BoolProperty
+from bpy.props import (
+    BoolProperty,
+    CollectionProperty,
+    EnumProperty,
+    IntProperty,
+    PointerProperty,
+    StringProperty,
+)
 from mathutils import Vector, Color, Euler
-from bpy.types import Operator
+from bpy.types import Operator, PropertyGroup, UIList
 
 
 def _cleanup_preferences():
@@ -730,69 +737,42 @@ _OBJECT_DATA_COLLECTIONS = {
     'POINTCLOUD': 'pointclouds',
 }
 
-_NUMBERED_SUFFIX_RE = re.compile(r'(?:\.[0-9]{3,})+\s*$')
+
+_OBJECT_TYPE_ICONS = {
+    'MESH': 'OUTLINER_OB_MESH',
+    'CURVE': 'OUTLINER_OB_CURVE',
+    'SURFACE': 'OUTLINER_OB_SURFACE',
+    'META': 'OUTLINER_OB_META',
+    'FONT': 'OUTLINER_OB_FONT',
+    'ARMATURE': 'OUTLINER_OB_ARMATURE',
+    'LATTICE': 'OUTLINER_OB_LATTICE',
+    'EMPTY': 'OUTLINER_OB_EMPTY',
+    'LIGHT': 'OUTLINER_OB_LIGHT',
+    'CAMERA': 'OUTLINER_OB_CAMERA',
+    'SPEAKER': 'OUTLINER_OB_SPEAKER',
+    'FORCE': 'OUTLINER_OB_FORCE_FIELD',
+    'LIGHT_PROBE': 'OUTLINER_OB_LIGHTPROBE',
+    'VOLUME': 'OUTLINER_OB_VOLUME',
+    'GREASEPENCIL': 'OUTLINER_OB_GREASEPENCIL',
+    'GPENCIL': 'OUTLINER_OB_GREASEPENCIL',
+    'CURVES': 'OUTLINER_OB_CURVES',
+    'POINTCLOUD': 'OUTLINER_OB_POINTCLOUD',
+}
+
+_RENAME_SCOPE_ITEMS = (
+    ('SELECTED', '仅选中', '仅处理当前选中的物体'),
+    ('VISIBLE', '当前可见', '处理当前场景中所有可见物体'),
+    ('ALL', '全部场景', '处理当前场景中的所有物体（含隐藏物体）'),
+)
+
+_REMOVE_MODE_ITEMS = (
+    ('PATTERN', '按样式', '按输入的文本样式移除（支持自动识别数字）'),
+    ('COUNT', '按字符数', '直接移除开头或末尾指定数量的字符'),
+)
 
 
 def _is_id_editable(id_block):
     return bool(getattr(id_block, 'is_editable', id_block.library is None))
-
-
-def _live_scene_collections():
-    live = set()
-    for scene in bpy.data.scenes:
-        root = scene.collection
-        if root is not None:
-            live.add(root)
-            live.update(root.children_recursive)
-    return live
-
-
-def _collect_dead_collections(live_collections):
-    """Return collections unreachable from any scene, instance, or live datablock."""
-    candidates = {
-        col for col in bpy.data.collections
-        if col not in live_collections and col.library is None and not col.use_fake_user
-    }
-    if not candidates:
-        return set()
-    col_refs = bpy.data.user_map(subset=candidates)
-    changed = True
-    while changed:
-        changed = False
-        for col in list(candidates):
-            refs = col_refs.get(col, set())
-            if any(ref is not col and ref not in candidates for ref in refs):
-                candidates.remove(col)
-                changed = True
-    return candidates
-
-
-def _collect_dead_objects(live_scene_objects, dead_collections):
-    """Return unreferenced objects not in any scene (including dead hierarchies/collections)."""
-    candidates = {
-        obj for obj in bpy.data.objects
-        if (
-            obj not in live_scene_objects
-            and obj.library is None
-            and _is_id_editable(obj)
-            and not obj.use_fake_user
-        )
-    }
-    if not candidates:
-        return set()
-    obj_refs = bpy.data.user_map(subset=candidates)
-    changed = True
-    while changed:
-        changed = False
-        for obj in list(candidates):
-            refs = obj_refs.get(obj, set())
-            if any(
-                ref is not obj and ref not in candidates and ref not in dead_collections
-                for ref in refs
-            ):
-                candidates.remove(obj)
-                changed = True
-    return candidates
 
 
 def _data_collection_for_object(obj):
@@ -802,11 +782,171 @@ def _data_collection_for_object(obj):
     return getattr(bpy.data, attr_name, None)
 
 
-def _remove_dead_data_blocker(data_collection, target_data, base_name):
-    blocker = data_collection.get((base_name, None))
+def _build_pattern_unit(pattern, match_digits=True):
+    if not pattern:
+        return ''
+    if match_digits:
+        parts = re.split(r'(\d+)', pattern)
+        return ''.join('[0-9]+' if part.isdigit() else re.escape(part) for part in parts if part)
+    return re.escape(pattern)
+
+
+def compile_prefix_regex(pattern, match_digits=True):
+    """Build a start-of-string regex from a user prefix pattern."""
+    unit = _build_pattern_unit(pattern, match_digits=match_digits)
+    if not unit:
+        return None
+    return re.compile(f'^{unit}')
+
+
+def compile_suffix_regex(pattern, match_digits=True):
+    """Build an end-of-string regex from a user suffix pattern.
+
+    When match_digits is True, digit runs in the pattern match any digits
+    (e.g. '.001' matches '.001', '.002', '.12', '.1234', and chained '.001.002').
+    """
+    unit = _build_pattern_unit(pattern, match_digits=match_digits)
+    if not unit:
+        return None
+    return re.compile(f'(?:{unit})+$')
+
+
+def strip_suffix_by_pattern(name, regex):
+    if not name or regex is None:
+        return name
+    match = regex.search(name)
+    if match is None:
+        return name
+    stripped = name[:match.start()]
+    return stripped if stripped else name
+
+
+def _collect_scope_objects(context, scope):
+    if scope == 'SELECTED':
+        source = getattr(context, 'selected_objects', ())
+    elif scope == 'VISIBLE':
+        source = getattr(context, 'visible_objects', None)
+        if source is None:
+            scene = getattr(context, 'scene', None)
+            source = [obj for obj in (scene.objects if scene else ()) if obj.visible_get()]
+    else:
+        scene = getattr(context, 'scene', None)
+        source = scene.objects if scene else ()
+    return sorted(list(source), key=lambda item: item.name)
+
+
+def build_batch_rename_rules(state):
+    """Compile active rename pipeline rules from state for fast repeated evaluation."""
+    prefix_regex = None
+    prefix_count = 0
+    if state.enable_remove_prefix:
+        if state.prefix_mode == 'PATTERN':
+            prefix_regex = compile_prefix_regex(state.prefix_pattern, match_digits=state.prefix_match_digits)
+        else:
+            prefix_count = max(0, int(state.prefix_count))
+
+    suffix_regex = None
+    suffix_count = 0
+    if state.enable_remove_suffix:
+        if state.suffix_mode == 'PATTERN':
+            suffix_regex = compile_suffix_regex(state.suffix_pattern, match_digits=state.suffix_match_digits)
+        else:
+            suffix_count = max(0, int(state.suffix_count))
+
+    return {
+        'enable_remove_prefix': state.enable_remove_prefix,
+        'prefix_mode': state.prefix_mode,
+        'prefix_regex': prefix_regex,
+        'prefix_count': prefix_count,
+        'enable_remove_suffix': state.enable_remove_suffix,
+        'suffix_mode': state.suffix_mode,
+        'suffix_regex': suffix_regex,
+        'suffix_count': suffix_count,
+    }
+
+
+def apply_batch_rename_rules(name, rules):
+    """Apply active rename pipeline rules and return (new_name, is_invalid)."""
+    result = name
+    if rules['enable_remove_prefix']:
+        if rules['prefix_mode'] == 'PATTERN':
+            regex = rules['prefix_regex']
+            if regex is not None:
+                match = regex.search(result)
+                if match is not None:
+                    result = result[match.end():]
+        else:
+            count = rules['prefix_count']
+            if count > 0:
+                result = result[count:] if count < len(result) else ''
+
+    if result and rules['enable_remove_suffix']:
+        if rules['suffix_mode'] == 'PATTERN':
+            regex = rules['suffix_regex']
+            if regex is not None:
+                match = regex.search(result)
+                if match is not None:
+                    result = result[:match.start()]
+        else:
+            count = rules['suffix_count']
+            if count > 0:
+                result = result[:-count] if count < len(result) else ''
+
+    is_invalid = (result == '' and result != name)
+    return result, is_invalid
+
+
+def refresh_batch_rename_preview(state, context=None):
+    """Rebuild the dual-column preview collection in WindowManager."""
+    if state is None:
+        return
+    ctx = context or bpy.context
+    objects = _collect_scope_objects(ctx, state.scope)
+    rules = build_batch_rename_rules(state)
+
+    state.preview_items.clear()
+    total_count = 0
+    changed_count = 0
+    invalid_count = 0
+
+    for obj in objects:
+        if not _is_id_editable(obj):
+            continue
+        total_count += 1
+        old_name = obj.name
+        new_name, is_invalid = apply_batch_rename_rules(old_name, rules)
+        will_change = (not is_invalid) and (new_name != old_name)
+        if will_change:
+            changed_count += 1
+        elif is_invalid:
+            invalid_count += 1
+
+        if state.only_show_changed and not will_change and not is_invalid:
+            continue
+
+        item = state.preview_items.add()
+        item.old_name = old_name
+        item.new_name = new_name if not is_invalid else ''
+        item.icon_name = _OBJECT_TYPE_ICONS.get(obj.type, 'OBJECT_DATA')
+        item.will_change = will_change
+        item.is_invalid = is_invalid
+
+    state.preview_total_count = total_count
+    state.preview_changed_count = changed_count
+    state.preview_invalid_count = invalid_count
+    if state.preview_index >= len(state.preview_items):
+        state.preview_index = max(0, len(state.preview_items) - 1)
+
+
+def _on_renamer_state_update(self, context):
+    refresh_batch_rename_preview(self, context)
+
+
+def _remove_zero_user_orphan(id_collection, target_id, name):
+    blocker = id_collection.get((name, None))
     if (
         blocker is None
-        or blocker == target_data
+        or blocker == target_id
         or blocker.library is not None
         or not _is_id_editable(blocker)
         or blocker.users != 0
@@ -816,125 +956,38 @@ def _remove_dead_data_blocker(data_collection, target_data, base_name):
     refs = bpy.data.user_map(subset={blocker}).get(blocker, set())
     if any(ref is not blocker for ref in refs):
         return False
-    data_collection.remove(blocker)
+    id_collection.remove(blocker)
     return True
 
 
-def _purge_unused_orphan_meshes():
-    candidates = {
-        mesh for mesh in bpy.data.meshes
-        if mesh.library is None and _is_id_editable(mesh) and mesh.users == 0 and not mesh.use_fake_user
-    }
-    if not candidates:
-        return 0
-    mesh_refs = bpy.data.user_map(subset=candidates)
-    removed = 0
-    for mesh in list(candidates):
-        refs = mesh_refs.get(mesh, set())
-        if any(ref is not mesh for ref in refs):
-            continue
-        bpy.data.meshes.remove(mesh)
-        removed += 1
-    return removed
+def execute_batch_rename(context, state):
+    """Apply the configured batch rename pipeline to target objects (and optionally datablocks)."""
+    targets = _collect_scope_objects(context, state.scope)
+    rules = build_batch_rename_rules(state)
 
-
-def _describe_blocker(blocker, current_scene_objects):
-    if blocker in current_scene_objects:
-        hidden_tag = ''
-        try:
-            if blocker.hide_viewport or blocker.hide_get():
-                hidden_tag = '、已隐藏'
-        except RuntimeError:
-            hidden_tag = '、未在当前视图层'
-        return f'当前场景({blocker.type}{hidden_tag})'
-    if blocker.library is not None:
-        return '外部链接库'
-    if blocker.use_fake_user:
-        return f'伪用户保护({blocker.type})'
-    return f'其他场景或数据引用({blocker.type})'
-
-
-def clean_object_name_suffixes(
-    context,
-    *,
-    selected_only=False,
-    only_mesh=False,
-    clean_data_names=True,
-    purge_orphans=True,
-):
-    """Strip .001-style suffixes from object names (and their datablocks) when unobstructed."""
-    live_scene_objects = {
-        obj for scene in bpy.data.scenes for obj in scene.objects
-    }
-    live_collections = _live_scene_collections()
-    dead_collections = _collect_dead_collections(live_collections)
-    dead_objects = _collect_dead_objects(live_scene_objects, dead_collections)
-
-    source_objects = context.selected_objects if selected_only else context.scene.objects
-    current_scene_objects = set(context.scene.objects)
-    targets = sorted(
-        (obj for obj in source_objects if not only_mesh or obj.type == 'MESH'),
-        key=lambda item: item.name,
-    )
-
+    matched_objects = 0
     renamed_objects = 0
     renamed_data = 0
-    skipped_objects = 0
-    removed_object_blockers = 0
-    removed_data_blockers = 0
-    name_conflicts = []
+    skipped_invalid = 0
 
     for obj in targets:
-        match = _NUMBERED_SUFFIX_RE.search(obj.name)
-        if match is None:
-            continue
-        original_name = obj.name
-        base_name = original_name[:match.start()]
-        if not base_name:
-            continue
         if not _is_id_editable(obj):
-            skipped_objects += 1
-            if len(name_conflicts) < 3:
-                name_conflicts.append(f'{original_name}（物体只读）')
             continue
-
-        obj.name = base_name
-        if obj.name == base_name:
+        old_name = obj.name
+        new_name, is_invalid = apply_batch_rename_rules(old_name, rules)
+        if is_invalid:
+            skipped_invalid += 1
+            continue
+        if new_name == old_name:
+            continue
+        matched_objects += 1
+        obj.name = new_name
+        if obj.name != new_name and _remove_zero_user_orphan(bpy.data.objects, obj, new_name):
+            obj.name = new_name
+        if obj.name != old_name:
             renamed_objects += 1
-            continue
-        obj.name = original_name
 
-        blocker = bpy.data.objects.get((base_name, None))
-        if blocker is not None and blocker in dead_objects:
-            bpy.data.objects.remove(blocker, do_unlink=True)
-            dead_objects.discard(blocker)
-            removed_object_blockers += 1
-            blocker = None
-
-        if blocker is not None:
-            skipped_objects += 1
-            if len(name_conflicts) < 3:
-                where = _describe_blocker(blocker, current_scene_objects)
-                name_conflicts.append(f'{original_name}（原名 {base_name} 已被{where}占用）')
-            continue
-
-        obj.name = base_name
-        if obj.name == base_name:
-            renamed_objects += 1
-        else:
-            obj.name = original_name
-            skipped_objects += 1
-
-    if purge_orphans and dead_objects:
-        for dead_obj in list(dead_objects):
-            try:
-                bpy.data.objects.remove(dead_obj, do_unlink=True)
-                removed_object_blockers += 1
-            except ReferenceError:
-                pass
-        dead_objects.clear()
-
-    if clean_data_names:
+    if state.clean_data_names:
         processed_data = set()
         for obj in targets:
             data = obj.data
@@ -945,116 +998,266 @@ def clean_object_name_suffixes(
                 continue
             processed_data.add(pointer)
 
-            match = _NUMBERED_SUFFIX_RE.search(data.name)
-            if match is None:
+            old_data_name = data.name
+            new_data_name, is_invalid = apply_batch_rename_rules(old_data_name, rules)
+            if is_invalid or new_data_name == old_data_name:
                 continue
-            original_data_name = data.name
-            base_data_name = original_data_name[:match.start()]
-            if not base_data_name:
-                continue
-
-            data.name = base_data_name
-            if data.name == base_data_name:
+            data.name = new_data_name
+            if data.name != new_data_name:
+                data_collection = _data_collection_for_object(obj)
+                if data_collection is not None and _remove_zero_user_orphan(
+                    data_collection, data, new_data_name
+                ):
+                    data.name = new_data_name
+            if data.name != old_data_name:
                 renamed_data += 1
-                continue
-            data.name = original_data_name
-
-            data_collection = _data_collection_for_object(obj)
-            if data_collection is not None and _remove_dead_data_blocker(
-                data_collection, data, base_data_name
-            ):
-                removed_data_blockers += 1
-                data.name = base_data_name
-                if data.name == base_data_name:
-                    renamed_data += 1
-                else:
-                    data.name = original_data_name
-
-    if purge_orphans:
-        removed_data_blockers += _purge_unused_orphan_meshes()
 
     return {
-        'checked_objects': len(targets),
+        'matched_objects': matched_objects,
         'renamed_objects': renamed_objects,
         'renamed_data': renamed_data,
-        'skipped_objects': skipped_objects,
-        'removed_object_blockers': removed_object_blockers,
-        'removed_data_blockers': removed_data_blockers,
-        'name_conflicts': name_conflicts,
+        'skipped_invalid': skipped_invalid,
     }
+
+
+class UVMMBatchRenamePreviewItem(PropertyGroup):
+    old_name: StringProperty(name='当前名称', default='')
+    new_name: StringProperty(name='修改后名称', default='')
+    icon_name: StringProperty(name='图标', default='OBJECT_DATA')
+    will_change: BoolProperty(default=False)
+    is_invalid: BoolProperty(default=False)
+
+
+class UVMMBatchRenamerState(PropertyGroup):
+    scope: EnumProperty(
+        name='范围',
+        items=_RENAME_SCOPE_ITEMS,
+        default='VISIBLE',
+        update=_on_renamer_state_update,
+    )
+    clean_data_names: BoolProperty(
+        name='同步修改数据块名',
+        description='同时按相同规则修改物体底层网格等数据块名称',
+        default=True,
+    )
+    only_show_changed: BoolProperty(
+        name='仅显示有变化',
+        description='开启时预览列表仅显示将被修改的物体；关闭时显示范围内全部物体',
+        default=True,
+        update=_on_renamer_state_update,
+    )
+
+    # 模块 1：移除前缀
+    enable_remove_prefix: BoolProperty(
+        name='移除前缀',
+        description='启用移除名称开头的前缀',
+        default=False,
+        update=_on_renamer_state_update,
+    )
+    prefix_mode: EnumProperty(
+        name='前缀方式',
+        items=_REMOVE_MODE_ITEMS,
+        default='PATTERN',
+        update=_on_renamer_state_update,
+    )
+    prefix_pattern: StringProperty(
+        name='前缀样式',
+        description='要移除的开头前缀样式，例如 SM_、SK_、01_',
+        default='SM_',
+        update=_on_renamer_state_update,
+    )
+    prefix_match_digits: BoolProperty(
+        name='识别数字',
+        description='自动将前缀样式中的数字识别为任意数字（例如 01_ 会同时匹配 02_、15_ 等）',
+        default=True,
+        update=_on_renamer_state_update,
+    )
+    prefix_count: IntProperty(
+        name='开头字符数',
+        description='直接移除名称开头的指定字符数量',
+        default=3,
+        min=0,
+        max=64,
+        update=_on_renamer_state_update,
+    )
+
+    # 模块 2：移除后缀
+    enable_remove_suffix: BoolProperty(
+        name='移除后缀',
+        description='启用移除名称末尾的后缀',
+        default=True,
+        update=_on_renamer_state_update,
+    )
+    suffix_mode: EnumProperty(
+        name='后缀方式',
+        items=_REMOVE_MODE_ITEMS,
+        default='PATTERN',
+        update=_on_renamer_state_update,
+    )
+    suffix_pattern: StringProperty(
+        name='后缀样式',
+        description='要移除的末尾后缀样式，例如 .001、_001、(1)、_copy',
+        default='.001',
+        update=_on_renamer_state_update,
+    )
+    suffix_match_digits: BoolProperty(
+        name='识别数字',
+        description='自动将后缀样式中的数字识别为任意数字（例如 .001 会同时匹配 .002、.003、.12 等）',
+        default=True,
+        update=_on_renamer_state_update,
+    )
+    suffix_count: IntProperty(
+        name='末尾字符数',
+        description='直接移除名称末尾的指定字符数量',
+        default=4,
+        min=0,
+        max=64,
+        update=_on_renamer_state_update,
+    )
+
+    preview_items: CollectionProperty(type=UVMMBatchRenamePreviewItem)
+    preview_index: IntProperty(default=0)
+    preview_total_count: IntProperty(default=0)
+    preview_changed_count: IntProperty(default=0)
+    preview_invalid_count: IntProperty(default=0)
+
+
+class UVMM_UL_BatchRenamePreview(UIList):
+    bl_idname = 'UVMM_UL_BatchRenamePreview'
+
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        row = layout.row(align=True)
+        if not item.will_change and not item.is_invalid:
+            row.active = False
+
+        split = row.split(factor=0.46, align=True)
+        left = split.row(align=True)
+        left.label(text=item.old_name, icon=item.icon_name or 'OBJECT_DATA')
+
+        rest = split.split(factor=0.12, align=True)
+        mid = rest.row(align=True)
+        mid.alignment = 'CENTER'
+        if item.is_invalid:
+            mid.label(text='', icon='ERROR')
+        else:
+            mid.label(text='→')
+
+        right = rest.row(align=True)
+        if item.is_invalid:
+            right.alert = True
+            right.label(text='（删后为空，跳过）')
+        else:
+            right.label(text=item.new_name)
 
 
 class UVMM_OT_CleanObjectSuffixes(Operator):
     bl_idname = 'uvmm.clean_object_suffixes'
-    bl_label = '清理模型后缀'
-    bl_description = '清理物体及网格数据块末尾的 .001 等数字后缀，并自动释放残留的孤立/幽灵占用数据；真实重名物体会保留后缀'
+    bl_label = '批量重命名'
+    bl_description = '类 UE5 批量重命名器：支持叠加移除前缀、移除后缀，并实时左右对比修改前后名称'
     bl_options = {'REGISTER', 'UNDO'}
 
-    selected_only: BoolProperty(
-        name='仅处理选中物体',
-        description='开启时仅清理当前选中的物体；关闭时清理当前场景全部物体',
-        default=False,
-    )
+    def invoke(self, context, event):
+        state = context.window_manager.uvmm_batch_renamer
+        # 默认规则：有选中物体时默认仅选中，否则默认当前场景全部可见
+        state.scope = 'SELECTED' if context.selected_objects else 'VISIBLE'
+        refresh_batch_rename_preview(state, context)
 
-    only_mesh: BoolProperty(
-        name='仅处理网格物体',
-        description='开启时仅处理网格物体；关闭时同时处理空物体、曲线、骨骼等其他物体',
-        default=False,
-    )
+        win = context.window
+        if win is not None and win.width > 0 and win.height > 0:
+            try:
+                center_x = int(win.width // 2)
+                # invoke_props_dialog 会从光标位置向下展开，适当上移 Y 使整个弹窗视觉居中
+                center_y = int(min(win.height - 60, win.height // 2 + 190))
+                win.cursor_warp(center_x, center_y)
+            except Exception:
+                pass
 
-    clean_data_names: BoolProperty(
-        name='同步清理网格数据块后缀',
-        description='同步去掉物体底层网格等数据块名称末尾的 .001 后缀，防止导出或大纲展开时仍显示后缀',
-        default=True,
-    )
-
-    purge_orphans: BoolProperty(
-        name='清理残留孤立数据',
-        description='清理未在任何场景使用的孤立物体与网格数据块，避免删除后重新导入再次产生 .001 后缀',
-        default=True,
-    )
+        return context.window_manager.invoke_props_dialog(self, width=560)
 
     def draw(self, context):
         layout = self.layout
-        layout.prop(self, 'selected_only')
-        layout.prop(self, 'only_mesh')
-        layout.prop(self, 'clean_data_names')
-        layout.prop(self, 'purge_orphans')
+        state = context.window_manager.uvmm_batch_renamer
+
+        # 1. 作用范围栏
+        top_row = layout.row(align=True)
+        scope_row = top_row.row(align=True)
+        scope_row.prop(state, 'scope', expand=True)
+        top_row.separator(factor=1.5)
+        top_row.prop(state, 'clean_data_names')
+
+        # 2. 规则卡片：移除前缀
+        prefix_box = layout.box()
+        p_head = prefix_box.row(align=True)
+        p_head.prop(state, 'enable_remove_prefix', text='移除前缀')
+        if state.enable_remove_prefix:
+            p_mode = p_head.row(align=True)
+            p_mode.prop(state, 'prefix_mode', expand=True)
+            p_row = prefix_box.row(align=True)
+            if state.prefix_mode == 'PATTERN':
+                p_row.prop(state, 'prefix_pattern', text='样式')
+                p_row.separator(factor=0.8)
+                p_row.prop(state, 'prefix_match_digits', text='识别数字')
+            else:
+                p_row.prop(state, 'prefix_count', text='移除开头字符数')
+
+        # 3. 规则卡片：移除后缀
+        suffix_box = layout.box()
+        s_head = suffix_box.row(align=True)
+        s_head.prop(state, 'enable_remove_suffix', text='移除后缀')
+        if state.enable_remove_suffix:
+            s_mode = s_head.row(align=True)
+            s_mode.prop(state, 'suffix_mode', expand=True)
+            s_row = suffix_box.row(align=True)
+            if state.suffix_mode == 'PATTERN':
+                s_row.prop(state, 'suffix_pattern', text='样式')
+                s_row.separator(factor=0.8)
+                s_row.prop(state, 'suffix_match_digits', text='识别数字')
+            else:
+                s_row.prop(state, 'suffix_count', text='移除末尾字符数')
+
+        # 4. 实时双栏预览区（左：当前名称 → 右：修改后名称）
+        preview_box = layout.box()
+        summary_row = preview_box.row(align=True)
+        summary_text = f'共 {state.preview_total_count} 个物体，将修改 {state.preview_changed_count} 个'
+        if state.preview_invalid_count:
+            summary_text += f'（{state.preview_invalid_count} 个结果为空将跳过）'
+        summary_row.label(text=summary_text, icon='OUTLINER')
+        summary_row.prop(state, 'only_show_changed')
+
+        header_split = preview_box.row(align=True).split(factor=0.46, align=True)
+        header_split.label(text='当前名称')
+        header_rest = header_split.split(factor=0.12, align=True)
+        header_mid = header_rest.row(align=True)
+        header_mid.alignment = 'CENTER'
+        header_mid.label(text='→')
+        header_rest.label(text='修改后名称')
+
+        preview_box.template_list(
+            'UVMM_UL_BatchRenamePreview',
+            '',
+            state,
+            'preview_items',
+            state,
+            'preview_index',
+            rows=9,
+            maxrows=14,
+        )
 
     def execute(self, context):
-        result = clean_object_name_suffixes(
-            context,
-            selected_only=self.selected_only,
-            only_mesh=self.only_mesh,
-            clean_data_names=self.clean_data_names,
-            purge_orphans=self.purge_orphans,
-        )
-        if (
-            result['renamed_objects'] == 0
-            and result['renamed_data'] == 0
-            and result['removed_object_blockers'] == 0
-            and result['removed_data_blockers'] == 0
-            and result['skipped_objects'] == 0
-        ):
-            scope = '所选物体' if self.selected_only else '当前场景'
-            self.report(
-                {'INFO'},
-                f"清理模型后缀：{scope}未发现可清理的 .001 等数字后缀（共检查 {result['checked_objects']} 个物体）",
-            )
-            return {'FINISHED'}
+        state = context.window_manager.uvmm_batch_renamer
+        if not state.enable_remove_prefix and not state.enable_remove_suffix:
+            self.report({'WARNING'}, '请至少启用一项重命名规则（移除前缀或移除后缀）')
+            return {'CANCELLED'}
 
-        summary = (
-            f"清理模型后缀完成：修正物体名 {result['renamed_objects']} 个、"
-            f"数据块名 {result['renamed_data']} 个，"
-            f"释放残留孤立物体 {result['removed_object_blockers']} 个、"
-            f"孤立网格 {result['removed_data_blockers']} 个"
+        result = execute_batch_rename(context, state)
+        refresh_batch_rename_preview(state, context)
+        msg = (
+            f"批量重命名完成：匹配 {result['matched_objects']} 个，"
+            f"已修改物体名 {result['renamed_objects']} 个、数据块名 {result['renamed_data']} 个"
         )
-        if result['skipped_objects']:
-            summary += f"，跳过冲突或只读物体 {result['skipped_objects']} 个"
-        if result['name_conflicts']:
-            summary += '：' + '；'.join(result['name_conflicts'])
-        report_level = {'WARNING'} if result['renamed_objects'] == 0 and result['skipped_objects'] > 0 else {'INFO'}
-        self.report(report_level, summary)
+        if result['skipped_invalid']:
+            msg += f"，跳过空名结果 {result['skipped_invalid']} 个"
+        self.report({'INFO'}, msg)
         return {'FINISHED'}
 
 
@@ -1130,6 +1333,9 @@ class UVMM_OT_CleanDuplicateImages(Operator):
 
 
 _OPERATOR_CLASSES = (
+    UVMMBatchRenamePreviewItem,
+    UVMMBatchRenamerState,
+    UVMM_UL_BatchRenamePreview,
     UVMM_OT_CleanObjectSuffixes,
     UVMM_OT_CleanDuplicateMaterials,
     UVMM_OT_MergeMaterialsByName,
@@ -1140,9 +1346,12 @@ _OPERATOR_CLASSES = (
 def register():
     for cls in _OPERATOR_CLASSES:
         bpy.utils.register_class(cls)
+    bpy.types.WindowManager.uvmm_batch_renamer = PointerProperty(type=UVMMBatchRenamerState)
 
 
 def unregister():
+    if hasattr(bpy.types.WindowManager, 'uvmm_batch_renamer'):
+        del bpy.types.WindowManager.uvmm_batch_renamer
     for cls in reversed(_OPERATOR_CLASSES):
         bpy.utils.unregister_class(cls)
 

@@ -8,7 +8,7 @@
   "SHADER": {
     "show_region_ui": false,
     "show_region_toolbar": false,
-    "active_panel_category": "Node"
+    "active_panel_category": "Tool"
   },
   "GEOMETRY": {
     "show_region_ui": true,
@@ -39,9 +39,9 @@
     "active_panel_category": ""
   },
   "TIMELINE": {
-    "show_region_ui": true,
+    "show_region_ui": false,
     "show_region_toolbar": false,
-    "show_region_channels": true,
+    "show_region_channels": false,
     "active_panel_category": "View"
   },
   "GRAPH": {
@@ -135,7 +135,7 @@
   "1795785195544": {
     "show_region_ui": false,
     "show_region_toolbar": false,
-    "active_panel_category": "Node"
+    "active_panel_category": "Tool"
   },
   "1795785200642": {
     "show_region_ui": true,
@@ -151,5 +151,15 @@
   "1796746081334": {
     "show_region_ui": true,
     "show_region_channels": true
+  },
+  "DOPESHEET_EDITOR": {
+    "show_region_ui": false,
+    "show_region_channels": false
+  },
+  "uv_test": {
+    "show_region_ui": true,
+    "show_region_toolbar": false,
+    "use_image_pin": true,
+    "active_panel_category": "UV Tools"
   }
 }

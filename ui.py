@@ -201,7 +201,7 @@ class VIEW3D_PT_UVMMMaterialTextureTools(Panel):
         row = layout.row(align=True)
         common_tool_operator(row, 'CLEAN_DUPLICATE_IMAGES', text="清理重复贴图", icon='IMAGE_DATA')
         common_tool_operator(row, 'RELOAD_ALL_TEXTURES', text="刷新全部贴图", icon='FILE_REFRESH')
-        row.operator("uvmm.clean_object_suffixes", text="清理模型后缀", icon='OUTLINER_OB_MESH')
+        row.operator("uvmm.clean_object_suffixes", text="批量重命名", icon='FONT_DATA')
 
         row = layout.row(align=True)
         common_tool_operator(row, 'GENERATE_ALPHA', text="生成 Alpha", icon='IMAGE_DATA')

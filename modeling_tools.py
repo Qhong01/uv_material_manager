@@ -880,15 +880,18 @@ class OUTLINER_OT_ToggleOperator(Operator):
             return {'CANCELLED'}
 
         if getattr(win.screen, 'show_fullscreen', False):
-            # Leave the temporary maximized screen first. On the next UI tick,
-            # discard the add-on's old secondary editor and open only Outliner.
-            try:
-                bpy.ops.screen.back_to_previous('EXEC_DEFAULT')
-            except RuntimeError as exc:
-                self.report({'ERROR'}, f"无法退出最大化视口: {exc}")
+            # Leave the temporary maximized/fullscreen area cleanly first so
+            # headers, panels, and toolbars are restored before opening Outliner.
+            from .workspace import (
+                close_secondary_area,
+                exit_fullscreen_area,
+                get_or_detect_secondary_area,
+                get_safe_window_and_screen,
+            )
+            if not exit_fullscreen_area(context):
+                self.report({'ERROR'}, "无法退出最大化/全屏视口")
                 return {'CANCELLED'}
 
-            from .workspace import close_secondary_area, get_or_detect_secondary_area, get_safe_window_and_screen
             restored_window, restored_screen = get_safe_window_and_screen(context)
             previous_secondary = get_or_detect_secondary_area(
                 restored_screen,

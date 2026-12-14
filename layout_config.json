@@ -1,30 +1,9 @@
 [
   {
-    "id": "1795785182610",
+    "id": "uv_test",
     "name": "切换UV",
     "editor_type": "UV",
     "direction": "LEFT",
     "ratio": 0.4000000059604645
-  },
-  {
-    "id": "1795785195544",
-    "name": "切换材质",
-    "editor_type": "SHADER",
-    "direction": "LEFT",
-    "ratio": 0.4000000059604645
-  },
-  {
-    "id": "1795785200642",
-    "name": "资产库",
-    "editor_type": "ASSETS",
-    "direction": "LEFT",
-    "ratio": 0.4000000059604645
-  },
-  {
-    "id": "1796746081334",
-    "name": "时间轴",
-    "editor_type": "TIMELINE",
-    "direction": "BOTTOM",
-    "ratio": 0.27195119857788086
   }
 ]
