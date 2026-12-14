@@ -2,13 +2,13 @@
   "UV": {
     "show_region_ui": true,
     "show_region_toolbar": false,
-    "active_panel_category": "UVPackmaster4",
+    "active_panel_category": "UV Tools",
     "use_image_pin": true
   },
   "SHADER": {
     "show_region_ui": false,
     "show_region_toolbar": false,
-    "active_panel_category": "Tool"
+    "active_panel_category": "Node"
   },
   "GEOMETRY": {
     "show_region_ui": true,
@@ -24,13 +24,13 @@
     "show_region_ui": true,
     "show_region_toolbar": true,
     "browse_mode": "ASSETS",
-    "asset_library_reference": "ZIYUAN",
-    "catalog_id": "645d0562-c941-4f3a-81ec-c0de72702241",
+    "asset_library_reference": "ALL",
+    "catalog_id": "5aa1e850-79d7-41c1-ab5d-dee499f86eff",
     "active_panel_category": "",
     "import_method": "FOLLOW_PREFS",
     "display_type": "THUMBNAIL",
     "filter_search": "",
-    "directory": "C:\\Users\\xiaohong\\AppData\\Roaming\\Blender Foundation\\Blender\\5.2\\scripts\\presets\\ZIYUAN\\"
+    "directory": ""
   },
   "FILES": {
     "show_region_ui": false,
@@ -68,7 +68,7 @@
   "uv1": {
     "show_region_ui": true,
     "show_region_toolbar": false,
-    "active_panel_category": "UVPackmaster4",
+    "active_panel_category": "UV Tools",
     "use_image_pin": true
   },
   "sh2": {
@@ -85,16 +85,71 @@
     "import_method": "FOLLOW_PREFS",
     "display_type": "THUMBNAIL",
     "filter_search": "",
-    "directory": "C:\\Users\\xiaohong\\AppData\\Roaming\\Blender Foundation\\Blender\\5.2\\scripts\\presets\\ZIYUAN\\"
+    "directory": "C:\\Users\\xiaohong\\AppData\\Roaming\\Blender Foundation\\Blender\\5.2\\scripts\\presets\\ZIYUAN\\",
+    "use_image_pin": true,
+    "active_panel_category": "UV Tools"
   },
   "IMAGE_EDITOR": {
-    "show_region_ui": false,
+    "show_region_ui": true,
     "show_region_toolbar": false,
-    "use_image_pin": false,
-    "active_panel_category": "UV Tools"
+    "use_image_pin": true,
+    "active_panel_category": "Mio3"
   },
   "NODE_EDITOR": {
     "show_region_ui": false,
     "show_region_toolbar": false
+  },
+  "test_uv": {
+    "show_region_ui": false,
+    "show_region_toolbar": false,
+    "use_image_pin": false
+  },
+  "1794566048787": {
+    "show_region_ui": true,
+    "show_region_toolbar": true,
+    "browse_mode": "ASSETS",
+    "asset_library_reference": "ALL",
+    "catalog_id": "e02df4c6-5222-4bf1-9bb6-d96c110b0de5",
+    "import_method": "FOLLOW_PREFS",
+    "display_type": "THUMBNAIL",
+    "filter_search": "",
+    "directory": ""
+  },
+  "FILE_BROWSER": {
+    "show_region_ui": true,
+    "show_region_toolbar": true,
+    "browse_mode": "ASSETS",
+    "asset_library_reference": "ALL",
+    "catalog_id": "0b9b317d-df3d-43f1-a635-d5c1961e095e",
+    "import_method": "FOLLOW_PREFS",
+    "display_type": "THUMBNAIL",
+    "filter_search": "",
+    "directory": ""
+  },
+  "1795785182610": {
+    "show_region_ui": true,
+    "show_region_toolbar": false,
+    "use_image_pin": true,
+    "active_panel_category": "UV Tools"
+  },
+  "1795785195544": {
+    "show_region_ui": false,
+    "show_region_toolbar": false,
+    "active_panel_category": "Node"
+  },
+  "1795785200642": {
+    "show_region_ui": true,
+    "show_region_toolbar": true,
+    "browse_mode": "ASSETS",
+    "asset_library_reference": "ALL",
+    "catalog_id": "5aa1e850-79d7-41c1-ab5d-dee499f86eff",
+    "import_method": "FOLLOW_PREFS",
+    "display_type": "THUMBNAIL",
+    "filter_search": "",
+    "directory": ""
+  },
+  "1796746081334": {
+    "show_region_ui": true,
+    "show_region_channels": true
   }
 }

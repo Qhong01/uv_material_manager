@@ -109,6 +109,21 @@ class OBJECT_OT_AutoSmooth(Operator):
         self.report({'INFO'}, f"成功应用 {int(self.angle)}° 自动平滑到 {processed} 个物体")
         return {'FINISHED'}
 
+
+class VIEW3D_MT_UVMMAutoSmoothPresets(bpy.types.Menu):
+    bl_idname = "VIEW3D_MT_uvmm_auto_smooth_presets"
+    bl_label = "自动平滑预设"
+
+    def draw(self, context):
+        layout = self.layout
+        for angle in (30, 60, 90, 180):
+            op = layout.operator(
+                OBJECT_OT_AutoSmooth.bl_idname,
+                text=f"自动平滑 {angle}°",
+                icon='MOD_SMOOTH',
+            )
+            op.angle = angle
+
 # 主面板
 class VIEW3D_PT_UltimateManager(Panel):
     bl_label = "常用工具"
@@ -119,97 +134,132 @@ class VIEW3D_PT_UltimateManager(Panel):
     bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, context):
+        # 分类内容由下方三个子面板绘制。
+        pass
+
+
+class VIEW3D_PT_UVMMModelingTools(Panel):
+    bl_label = "建模操作"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "UV Tools"
+    bl_parent_id = "VIEW3D_PT_UltimateManager"
+
+    def draw(self, context):
         layout = self.layout
-        props = context.scene.um_props
-        
-        # 0. 常用建模、大纲与着色工具栏 (第一排：拍平面、合并材质、填充孔洞、大纲视图、清理法线、着色菜单)
-        tools_row = layout.row(align=True)
-        tools_row.operator_context = 'INVOKE_REGION_WIN'
-        tools_row.operator("mesh.flatten_face_by_three_vertices", text="拍平面", icon='SNAP_FACE')
-        tools_row.operator("object.ultra_material_combine", text="合并材质", icon='NODETREE')
-        tools_row.operator("mesh.zhineng_fill_holes", text="填充孔洞", icon='SELECT_DIFFERENCE')
+        layout.operator_context = 'INVOKE_REGION_WIN'
 
-        outliner_state = getattr(context.scene, "outliner_state", None)
-        if outliner_state and outliner_state.is_open:
-            tools_row.operator("view3d.toggle_outliner", text="关闭大纲", icon='X')
-        else:
-            tools_row.operator("view3d.toggle_outliner", text="大纲视图", icon='OUTLINER')
+        row = layout.row(align=True)
+        row.operator("mesh.flatten_face_by_three_vertices", text="拍平面", icon='SNAP_FACE')
+        row.operator("mesh.zhineng_fill_holes", text="填充孔洞", icon='SELECT_DIFFERENCE')
+        common_tool_operator(row, 'CLEAR_NORMALS', text="清理法线", icon='NORMALS_FACE')
 
-        common_tool_operator(tools_row, 'CLEAR_NORMALS',
-                             icon='NORMALS_FACE', text="清理法线")
-        shading_op = tools_row.operator("wm.call_panel", text="着色", icon='SHADING_SOLID')
-        shading_op.name = "VIEW3D_PT_QuickShadingPopover"
-
-        # 第二排建模与选择工具栏
-        tools_row2 = layout.row(align=True)
-        tools_row2.operator_context = 'INVOKE_REGION_WIN'
-        tools_row2.operator("mesh.smart_loop_select", text="智能环选", icon='MOD_EDGESPLIT')
-        tools_row2.operator("view3d.open_rotate_90_menu", text="90°旋转", icon='DRIVER_ROTATIONAL_DIFFERENCE')
-        tools_row2.operator("mesh.select_face_ring_region", text="圈内选面", icon='FACESEL')
-        common_tool_operator(tools_row2, 'PICK_MATERIAL',
-                             text="吸材质", icon='EYEDROPPER')
-        tools_row2.operator("mesh.edge_rail_rotate", text="滑动旋转", icon='DRIVER_ROTATIONAL_DIFFERENCE')
-        tools_row2.operator("object.quick_mirror_gesture", text="快速镜像", icon='MOD_MIRROR')
-
-        focus_row = layout.row(align=True)
-        focus_row.operator_context = 'INVOKE_REGION_WIN'
-        focus_menu = focus_row.operator("wm.call_menu", text="聚焦", icon='VIEWZOOM')
-        focus_menu.name = "VIEW3D_MT_uvmm_focus_actions"
-        focus_row.operator("mesh.uvmm_smart_vertex", text="智能顶点", icon='VERTEXSEL')
-        focus_row.operator("mesh.uvmm_smart_edge", text="智能边", icon='EDGESEL')
-        smart_edge_menu = focus_row.operator(
-            "wm.call_menu", text="", icon='DOWNARROW_HLT')
+        row = layout.row(align=True)
+        row.operator("mesh.smart_loop_select", text="智能环选", icon='MOD_EDGESPLIT')
+        row.operator("mesh.select_face_ring_region", text="圈内选面", icon='FACESEL')
+        row.operator("mesh.uvmm_smart_vertex", text="智能顶点", icon='VERTEXSEL')
+        row.operator("mesh.uvmm_smart_edge", text="智能边", icon='EDGESEL')
+        smart_edge_menu = row.operator("wm.call_menu", text="", icon='DOWNARROW_HLT')
         smart_edge_menu.name = "VIEW3D_MT_uvmm_smart_edge_actions"
-        common_tool_operator(focus_row, 'CLEAN_DUPLICATE_IMAGES',
-                             text="", icon='IMAGE_DATA')
-        common_tool_operator(focus_row, 'RELOAD_ALL_TEXTURES',
-                             text="", icon='FILE_REFRESH')
-        common_tool_operator(focus_row, 'CLEAN_DUPLICATE_MATERIALS',
-                             text="", icon='BRUSH_DATA')
-        common_tool_operator(focus_row, 'MERGE_MATERIALS_BY_NAME',
-                             text="", icon='SORTALPHA')
 
-        alpha_row = layout.row(align=True)
-        alpha_row.operator_context = 'INVOKE_REGION_WIN'
-        common_tool_operator(alpha_row, 'GENERATE_ALPHA',
-                             text="生成 Alpha", icon='IMAGE_DATA')
-        alpha_settings = alpha_row.operator(
-            "wm.call_panel", text="", icon='PREFERENCES')
+        row = layout.row(align=True)
+        row.operator("mesh.edge_rail_rotate", text="滑动旋转", icon='DRIVER_ROTATIONAL_DIFFERENCE')
+        row.operator("view3d.open_rotate_90_menu", text="90°旋转", icon='DRIVER_ROTATIONAL_DIFFERENCE')
+        row.operator("object.quick_mirror_gesture", text="快速镜像", icon='MOD_MIRROR')
+        smooth_menu = row.operator("wm.call_menu", text="自动平滑", icon='MOD_SMOOTH')
+        smooth_menu.name = VIEW3D_MT_UVMMAutoSmoothPresets.bl_idname
+
+        addon = context.preferences.addons.get(__package__)
+        if addon is not None:
+            layout.prop(
+                addon.preferences,
+                "sculpt_transform_shortcuts_enabled",
+                text="雕刻变换快捷键",
+                icon='ORIENTATION_VIEW',
+                toggle=True,
+            )
+
+
+class VIEW3D_PT_UVMMMaterialTextureTools(Panel):
+    bl_label = "材质与贴图"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "UV Tools"
+    bl_parent_id = "VIEW3D_PT_UltimateManager"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.operator_context = 'INVOKE_REGION_WIN'
+
+        row = layout.row(align=True)
+        row.operator("object.ultra_material_combine", text="合并材质", icon='NODETREE')
+        common_tool_operator(row, 'PICK_MATERIAL', text="吸材质", icon='EYEDROPPER')
+        common_tool_operator(row, 'CLEAN_DUPLICATE_MATERIALS', text="清理重复材质", icon='BRUSH_DATA')
+        common_tool_operator(row, 'MERGE_MATERIALS_BY_NAME', text="按名称合并", icon='SORTALPHA')
+
+        row = layout.row(align=True)
+        common_tool_operator(row, 'CLEAN_DUPLICATE_IMAGES', text="清理重复贴图", icon='IMAGE_DATA')
+        common_tool_operator(row, 'RELOAD_ALL_TEXTURES', text="刷新全部贴图", icon='FILE_REFRESH')
+        common_tool_operator(row, 'CLEAN_OBJECT_SUFFIXES', text="清理模型后缀", icon='OUTLINER_OB_MESH')
+
+        row = layout.row(align=True)
+        common_tool_operator(row, 'GENERATE_ALPHA', text="生成 Alpha", icon='IMAGE_DATA')
+        alpha_settings = row.operator("wm.call_panel", text="", icon='PREFERENCES')
         alpha_settings.name = "VIEW3D_PT_UVMMAlphaSettings"
+
         addon = context.preferences.addons.get(__package__)
         if addon is not None:
             common_tool_operator(
-                alpha_row, 'TOGGLE_AUTO_LINK_TEXTURES', text="贴图自动连接",
+                row, 'TOGGLE_AUTO_LINK_TEXTURES', text="贴图自动连接",
                 depress=addon.preferences.auto_link_textures)
-            auto_link_settings = alpha_row.operator(
-                "wm.call_panel", text="", icon='PREFERENCES')
+            auto_link_settings = row.operator("wm.call_panel", text="", icon='PREFERENCES')
             auto_link_settings.name = "VIEW3D_PT_UVMMTextureAutoLinkSettings"
-        vertex_color_menu = alpha_row.operator(
-            "wm.call_menu", text="顶点色", icon='VPAINT_HLT')
+
+        vertex_color_menu = row.operator("wm.call_menu", text="顶点色", icon='VPAINT_HLT')
         vertex_color_menu.name = "UVMM_MT_vertex_colors"
 
-        # 1. 动态自定义分屏工具栏 (第三排：只放分屏功能按键，右侧保留配置齿轮)
+
+class VIEW3D_PT_UVMMSceneViewTools(Panel):
+    bl_label = "场景与视图"
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "UV Tools"
+    bl_parent_id = "VIEW3D_PT_UltimateManager"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        layout = self.layout
+        layout.operator_context = 'INVOKE_REGION_WIN'
+
+        row = layout.row(align=True)
+        focus_menu = row.operator("wm.call_menu", text="聚焦", icon='VIEWZOOM')
+        focus_menu.name = "VIEW3D_MT_uvmm_focus_actions"
+
+        outliner_state = getattr(context.scene, "outliner_state", None)
+        if outliner_state and outliner_state.is_open:
+            row.operator("view3d.toggle_outliner", text="关闭大纲", icon='X')
+        else:
+            row.operator("view3d.toggle_outliner", text="大纲视图", icon='OUTLINER')
+
+        shading_op = row.operator("wm.call_panel", text="着色", icon='SHADING_SOLID')
+        shading_op.name = "VIEW3D_PT_QuickShadingPopover"
+
         from .workspace import get_editor_icon
 
         top_row = layout.row(align=True)
-        top_row.operator_context = 'INVOKE_REGION_WIN'
         active_id = getattr(context.window_manager, "um_active_layout_id", "")
         custom_layouts = getattr(context.scene, "um_custom_layouts", [])
 
-        if len(custom_layouts) == 0:
-            add_layout = top_row.operator(
-                "wm.call_menu", text="添加分屏视图", icon='ADD')
+        if not custom_layouts:
+            add_layout = top_row.operator("wm.call_menu", text="添加分屏视图", icon='ADD')
             add_layout.name = "WORKSPACE_MT_add_custom_layout_menu"
         else:
             for idx, item in enumerate(custom_layouts):
-                is_active = (active_id == item.id)
+                is_active = active_id == item.id
                 icon_name = get_editor_icon(item.editor_type)
                 slot_num = idx + 1
-                if slot_num <= 10:
-                    op_id = f"screen.toggle_custom_layout_{slot_num}"
-                else:
-                    op_id = "screen.toggle_custom_layout"
-
+                op_id = f"screen.toggle_custom_layout_{slot_num}" if slot_num <= 10 else "screen.toggle_custom_layout"
                 btn = top_row.operator(op_id, text=item.name, icon=icon_name, depress=is_active)
                 if op_id == "screen.toggle_custom_layout":
                     btn.item_id = item.id
@@ -223,38 +273,25 @@ class VIEW3D_PT_UltimateManager(Panel):
             depress=context.scene.um_show_layout_settings)
         toggle_layout_settings.data_path = "scene.um_show_layout_settings"
 
-        # 2. 分屏视图管理配置展开面板 (单行紧凑模式：名称 + 方位 + 占比 + 删除)
         if getattr(context.scene, "um_show_layout_settings", False):
             cfg_box = layout.box()
             cfg_hdr = cfg_box.row(align=True)
             cfg_hdr.label(text="自定义分屏视图管理器", icon='PREFERENCES')
-            add_layout = cfg_hdr.operator(
-                "wm.call_menu", text="添加新项", icon='ADD')
+            add_layout = cfg_hdr.operator("wm.call_menu", text="添加新项", icon='ADD')
             add_layout.name = "WORKSPACE_MT_add_custom_layout_menu"
 
-            if len(custom_layouts) == 0:
+            if not custom_layouts:
                 cfg_box.label(text="暂未添加任何分屏视图，点击右上角「添加新项」开始配置", icon='INFO')
             else:
                 for idx, item in enumerate(custom_layouts):
-                    r = cfg_box.row(align=True)
-                    r.prop(item, "name", text="")
-                    r.prop(item, "direction", text="")
-                    r.prop(item, "ratio", text="", slider=True)
-                    del_sub = r.row(align=True)
+                    row = cfg_box.row(align=True)
+                    row.prop(item, "name", text="")
+                    row.prop(item, "direction", text="")
+                    row.prop(item, "ratio", text="", slider=True)
+                    del_sub = row.row(align=True)
                     del_sub.scale_x = 0.7
                     del_op = del_sub.operator("workspace.remove_custom_layout", text="", icon='TRASH')
                     del_op.index = idx
-
-        # 自动平滑功能区
-        smooth_box = layout.box()
-        
-        # 第一行：预设角度按钮
-        angles_row = smooth_box.row(align=True)
-        for angle in [30, 60, 90, 180]:
-            op = angles_row.operator("object.auto_smooth_pro", text=str(angle))
-            op.angle = angle
-        
-        obj = context.object      
 
     def draw_uv_section(self, layout, context, obj):
         if not obj or obj.type != 'MESH':
@@ -625,7 +662,11 @@ class VIEW3D_PT_MaterialManager(Panel):
 def register():
     bpy.utils.register_class(CUSTOM_OT_ClearNormals)
     bpy.utils.register_class(OBJECT_OT_AutoSmooth)
+    bpy.utils.register_class(VIEW3D_MT_UVMMAutoSmoothPresets)
     bpy.utils.register_class(VIEW3D_PT_UltimateManager)
+    bpy.utils.register_class(VIEW3D_PT_UVMMModelingTools)
+    bpy.utils.register_class(VIEW3D_PT_UVMMMaterialTextureTools)
+    bpy.utils.register_class(VIEW3D_PT_UVMMSceneViewTools)
     bpy.utils.register_class(VIEW3D_PT_UVLayerManager)
     bpy.utils.register_class(IMAGE_PT_UVManager)
     bpy.utils.register_class(IMAGE_PT_UVCheck)
@@ -637,7 +678,10 @@ def unregister():
     bpy.utils.unregister_class(IMAGE_PT_UVCheck)
     bpy.utils.unregister_class(IMAGE_PT_UVManager)
     bpy.utils.unregister_class(VIEW3D_PT_UVLayerManager)
+    bpy.utils.unregister_class(VIEW3D_PT_UVMMSceneViewTools)
+    bpy.utils.unregister_class(VIEW3D_PT_UVMMMaterialTextureTools)
+    bpy.utils.unregister_class(VIEW3D_PT_UVMMModelingTools)
     bpy.utils.unregister_class(VIEW3D_PT_UltimateManager)
+    bpy.utils.unregister_class(VIEW3D_MT_UVMMAutoSmoothPresets)
     bpy.utils.unregister_class(OBJECT_OT_AutoSmooth)
     bpy.utils.unregister_class(CUSTOM_OT_ClearNormals)
-

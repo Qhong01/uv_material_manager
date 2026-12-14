@@ -868,17 +868,27 @@ def _clear_face_stack_when_all_revealed(scene):
     return True
 
 
+def _deferred_focus_face_stack_check():
+    cleared = False
+    for scene in bpy.data.scenes:
+        if _clear_face_stack_when_all_revealed(scene):
+            cleared = True
+    if cleared:
+        _tag_viewports_redraw()
+    return None
+
+
 @persistent
 def _clear_focus_face_stack_when_all_revealed(scene, depsgraph):
     stack = getattr(scene, 'uvmm_focus_face_stack', None)
     if stack is None or not stack.levels or stack.is_updating:
         return
-    if depsgraph is not None and not any(isinstance(update.id, (
-            bpy.types.Mesh, bpy.types.Object, bpy.types.Scene, bpy.types.Collection,
-    )) for update in depsgraph.updates):
+    if depsgraph is not None and not any(
+            isinstance(update.id, bpy.types.Mesh) and update.is_updated_geometry
+            for update in depsgraph.updates):
         return
-    if _clear_face_stack_when_all_revealed(scene):
-        _tag_viewports_redraw()
+    if not bpy.app.timers.is_registered(_deferred_focus_face_stack_check):
+        bpy.app.timers.register(_deferred_focus_face_stack_check, first_interval=0.05)
 
 
 def _register_focus_stack_handler():
@@ -895,6 +905,8 @@ def _unregister_focus_stack_handler():
         handlers.remove(_clear_focus_stack_when_all_revealed)
     if _clear_focus_face_stack_when_all_revealed in handlers:
         handlers.remove(_clear_focus_face_stack_when_all_revealed)
+    if bpy.app.timers.is_registered(_deferred_focus_face_stack_check):
+        bpy.app.timers.unregister(_deferred_focus_face_stack_check)
 
 
 _CLASSES = (

@@ -109,54 +109,19 @@ def _reset_refresh_runtime():
         state.uv_mesh_states.clear()
 
 
-def _enforce_uv_display_exclusivity(prefs):
-    if (prefs.uv_mode_normalizing or not prefs.uv_show_checker
-            or prefs.uv_display_mode == 'MATERIAL'):
-        return
-    prefs.uv_mode_normalizing = True
-    try:
-        prefs.uv_show_stretch = False
-        prefs.uv_show_orientation = False
-    finally:
-        prefs.uv_mode_normalizing = False
-
-
-def _update_uv_feature(self, context, feature):
-    if self.uv_mode_normalizing:
-        return
-    if self.uv_display_mode == 'CLASSIC' and getattr(self, feature):
-        self.uv_mode_normalizing = True
-        try:
-            if feature == 'uv_show_checker':
-                self.uv_show_stretch = self.uv_show_orientation = False
-            else:
-                self.uv_show_checker = False
-        finally:
-            self.uv_mode_normalizing = False
+def _update_uv_stretch(self, context):
     _update_scene_overlay(self, context)
 
 
-def _update_uv_stretch(self, context):
-    _update_uv_feature(self, context, 'uv_show_stretch')
-
-
 def _update_uv_orientation(self, context):
-    _update_uv_feature(self, context, 'uv_show_orientation')
+    _update_scene_overlay(self, context)
 
 
 def _update_uv_checker(self, context):
-    _update_uv_feature(self, context, 'uv_show_checker')
+    _update_scene_overlay(self, context)
 
 
 def _update_uv_display_mode(self, context):
-    if self.uv_mode_normalizing:
-        return
-    if self.uv_display_mode == 'CLASSIC' and (self.uv_show_stretch or self.uv_show_orientation):
-        self.uv_mode_normalizing = True
-        try:
-            self.uv_show_checker = False
-        finally:
-            self.uv_mode_normalizing = False
     _update_scene_overlay(self, context)
 
 
@@ -173,7 +138,6 @@ def _update_scene_overlay(self, context):
             self.uv_material_colors_initialized = True
         finally:
             self.uv_mode_normalizing = False
-    _enforce_uv_display_exclusivity(self)
     style_only_material = (
         self.uv_display_mode == 'MATERIAL'
         and all(
@@ -194,26 +158,14 @@ def _update_scene_overlay(self, context):
         for scene in bpy.data.scenes)
     if checker_closed:
         checker_texture.clear()
+    if self.uv_show_checker:
+        from . import checker_shader
+        checker_shader.update_settings(self)
     _sync_all_scenes(self, force_refresh=not style_only_material)
-    show_diagnostics = any((
-        self.uv_show_stretch,
-        self.uv_show_checker,
-        self.uv_show_orientation,
-    ))
-    color_type, shading = _diagnostic_shading(self)
-    diagnostic.set_viewport_mode(context, show_diagnostics, color_type, shading)
     if not bpy.app.timers.is_registered(_redraw_viewports):
         bpy.app.timers.register(_redraw_viewports, first_interval=0.1)
     diagnostic.start_refresh_timer()
     _schedule_preferences_save()
-
-
-def _diagnostic_shading(prefs):
-    if prefs.uv_show_checker:
-        return 'TEXTURE', 'SOLID'
-    if prefs.uv_display_mode == 'MATERIAL':
-        return 'MATERIAL', 'MATERIAL'
-    return 'VERTEX', 'SOLID'
 
 
 _CHECKER_DEFAULT_DENSITY = 64
@@ -337,7 +289,6 @@ def _restore_overlay_settings(_dummy):
         _reset_refresh_runtime()
         prefs = addon.preferences
         _init_checker_density_key(prefs)
-        _enforce_uv_display_exclusivity(prefs)
         _sync_all_scenes(prefs)
         diagnostic.start_refresh_timer()
 
@@ -348,36 +299,20 @@ def _disable_checker_before_lifecycle_change(_dummy):
     addon = bpy.context.preferences.addons.get(ADDON_ID)
     checker_texture.clear()
     native_preview.suspend_for_save()
-    if addon is not None and addon.preferences.uv_display_mode == 'MATERIAL':
+    if addon is not None and any((addon.preferences.uv_show_checker,
+                                  addon.preferences.uv_show_stretch,
+                                  addon.preferences.uv_show_orientation)):
         for scene in bpy.data.scenes:
             if hasattr(scene, 'model_checker_state'):
                 state = scene.model_checker_state
                 state.native_resume = True
-                diagnostic.sync_viewport_mode(scene, True, state.preview_shading_color_type,
-                                              state.preview_shading_type)
         return
-    checker_was_enabled = addon is not None and addon.preferences.uv_show_checker
-    if checker_was_enabled:
-        addon.preferences.uv_show_checker = False
-    diagnostic.remove_checker_previews()
-
-    if not checker_was_enabled:
-        return
-    for scene in bpy.data.scenes:
-        if not hasattr(scene, "model_checker_state"):
-            continue
-        state = scene.model_checker_state
-        state.uv_show_checker = False
-        diagnostic.mark_full_refresh(state)
-        state.overlay_cache_dirty = True
-        remaining = any((state.uv_show_stretch, state.uv_show_orientation))
-        diagnostic.sync_viewport_mode(scene, remaining, 'VERTEX')
 
 
 @persistent
 def _resume_native_preview(_dummy):
     addon = bpy.context.preferences.addons.get(ADDON_ID)
-    if addon is None or addon.preferences.uv_display_mode != 'MATERIAL':
+    if addon is None:
         return
     for scene in bpy.data.scenes:
         if not hasattr(scene, 'model_checker_state'):
@@ -385,11 +320,6 @@ def _resume_native_preview(_dummy):
         state = scene.model_checker_state
         if state.native_resume:
             state.native_resume = False
-            enabled = any((addon.preferences.uv_show_stretch,
-                           addon.preferences.uv_show_orientation,
-                           addon.preferences.uv_show_checker))
-            color_type, shading = _diagnostic_shading(addon.preferences)
-            diagnostic.sync_viewport_mode(scene, enabled, color_type, shading)
             diagnostic.mark_full_refresh(state)
     diagnostic.start_refresh_timer()
 
@@ -397,11 +327,13 @@ def _resume_native_preview(_dummy):
 @persistent
 def _suspend_native_before_undo(_dummy):
     """Release evaluated preview links before Blender replaces its Main IDs."""
+    if _uv_checks_adjustment_is_running():
+        return
     checker_texture.clear()
     states = [scene.model_checker_state for scene in bpy.data.scenes
               if hasattr(scene, 'model_checker_state')]
     addon = bpy.context.preferences.addons.get(ADDON_ID)
-    active = addon is not None and addon.preferences.uv_display_mode == 'MATERIAL' and any((
+    active = addon is not None and any((
         addon.preferences.uv_show_stretch,addon.preferences.uv_show_orientation,
         addon.preferences.uv_show_checker))
     if not active and not any(state.uv_native_scratch for state in states):
@@ -422,6 +354,8 @@ def _suspend_native_before_undo(_dummy):
 
 @persistent
 def _refresh_native_after_undo(_dummy):
+    if _uv_checks_adjustment_is_running():
+        return
     checker_texture.clear()
     overlay._clear_overlay_cache(None)
     native_preview.remove_all()
@@ -441,6 +375,21 @@ def _refresh_native_after_undo(_dummy):
                 item.native_force_refresh = True
             diagnostic.mark_full_refresh(state)
     diagnostic.start_refresh_timer()
+
+
+def _uv_checks_adjustment_is_running():
+    """Avoid global preview teardown while F9 is repeating the display operator."""
+    window_manager = bpy.context.window_manager
+    if window_manager is None:
+        return False
+    try:
+        return any(
+            getattr(operator, "bl_idname", "")
+            == "MESH_OT_model_checker_uv_checks"
+            for operator in window_manager.operators
+        )
+    except (AttributeError, ReferenceError, RuntimeError):
+        return False
 
 
 class MC_PG_mesh_state(bpy.types.PropertyGroup):
@@ -557,7 +506,7 @@ class MC_AddonPreferences(bpy.types.AddonPreferences):
     uv_show_boundaries: BoolProperty(name="显示 UV 分界边", default=False, update=_update_scene_overlay)
     uv_boundary_color: FloatVectorProperty(name="边界颜色", subtype='COLOR', size=3, default=(1.0, 0.55, 0.08), min=0.0, max=1.0, update=_update_scene_overlay)
     uv_boundary_width: FloatProperty(name="分界线粗细", default=4.0, min=1.0, max=12.0, update=_update_boundary_width)
-    uv_show_checker: BoolProperty(name="显示棋盘格", description="使用已有可编辑材质显示实体棋盘格",
+    uv_show_checker: BoolProperty(name="显示棋盘格", description="在材质预览显示 UV 棋盘格；实体模式不显示棋盘格",
                                   default=False, update=_update_uv_checker)
     uv_checker_opacity: FloatProperty(name="棋盘格透明度", default=0.75, min=0.0, max=1.0, update=_update_checker_settings)
     uv_checker_density: IntProperty(name="棋盘格密度", default=64, min=1, max=256, update=_update_checker_settings)
@@ -639,7 +588,6 @@ def _migrate_overlay_opacity_defaults():
     if addon is None:
         return
     prefs = addon.preferences
-    _enforce_uv_display_exclusivity(prefs)
     if prefs.uv_overlay_tuning_version >= 6:
         return
     if prefs.uv_overlay_tuning_version >= 4:
@@ -727,10 +675,22 @@ def _initialize_after_register():
     if addon is not None:
         _reset_refresh_runtime()
         prefs = addon.preferences
+        for scene in bpy.data.scenes:
+            if hasattr(scene, 'model_checker_state'):
+                state = scene.model_checker_state
+                # Older versions changed Blender's shading mode. Keep the
+                # user's current native mode and discard that legacy restore
+                # bookmark so no later cleanup switches it unexpectedly.
+                state.preview_shading_saved = False
+                state.preview_area_pointer = ""
         _migrate_check_display_defaults(prefs)
-        if prefs.uv_display_mode_version < 1:
-            prefs.uv_display_mode = 'MATERIAL'
-            prefs.uv_display_mode_version = 1
+        if prefs.uv_display_mode_version < 2 or prefs.uv_display_mode != 'MATERIAL':
+            prefs.uv_mode_normalizing = True
+            try:
+                prefs.uv_display_mode = 'MATERIAL'
+                prefs.uv_display_mode_version = 2
+            finally:
+                prefs.uv_mode_normalizing = False
             _schedule_preferences_save()
         needs_save = any((
             prefs.uv_show_stretch,
@@ -745,7 +705,6 @@ def _initialize_after_register():
         if needs_save:
             _schedule_preferences_save()
         _init_checker_density_key(prefs)
-        _enforce_uv_display_exclusivity(prefs)
         _sync_all_scenes(prefs)
         diagnostic.start_refresh_timer()
     return None
@@ -773,7 +732,7 @@ def register():
             handler_list.append(_disable_checker_before_lifecycle_change)
     if not bpy.app.timers.is_registered(_initialize_after_register):
         bpy.app.timers.register(_initialize_after_register, first_interval=0.1)
-    for handlers in (bpy.app.handlers.save_post, bpy.app.handlers.render_post,
+    for handlers in (bpy.app.handlers.save_post, bpy.app.handlers.save_post_fail, bpy.app.handlers.render_post,
                      bpy.app.handlers.render_cancel):
         if _resume_native_preview not in handlers:
             handlers.append(_resume_native_preview)
@@ -808,7 +767,7 @@ def unregister():
     ):
         if _disable_checker_before_lifecycle_change in handler_list:
             handler_list.remove(_disable_checker_before_lifecycle_change)
-    for handlers in (bpy.app.handlers.save_post, bpy.app.handlers.render_post,
+    for handlers in (bpy.app.handlers.save_post, bpy.app.handlers.save_post_fail, bpy.app.handlers.render_post,
                      bpy.app.handlers.render_cancel):
         if _resume_native_preview in handlers:
             handlers.remove(_resume_native_preview)

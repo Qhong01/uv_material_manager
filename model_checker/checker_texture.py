@@ -1,4 +1,4 @@
-"""Workbench checker preview using an unconnected texture on existing materials."""
+"""Checker image and material-preview support for UV diagnostics."""
 
 import bpy
 import numpy as np
@@ -9,14 +9,13 @@ from . import diagnostic
 _NODE_TAG = 'uvmm_workbench_checker'
 _IMAGE_TAG = 'uvmm_workbench_checker_image'
 _GROUP_TAG = 'uvmm_workbench_checker_group'
-_TEXTURE_NAME = 'Viewport Checker Image'
 
 
 def _checker_pixels(prefs):
     source = diagnostic.checker_overlay_image(prefs)
     density = max(1, int(prefs.uv_checker_density))
     if source is None or not all(source.size):
-        size = min(1024, max(64, 4 * density))
+        size = max(1024, min(2048, 8 * density))
         steps = np.arange(size) * density // size
         squares = (steps[:, None] + steps[None, :]) % 2
         palette = np.asarray((prefs.uv_checker_color_a, prefs.uv_checker_color_b), dtype=np.float32)
@@ -62,64 +61,78 @@ def _remove(nodes, node):
     nodes.remove(node)
 
 
-def clear():
-    if not any(group.users and group.get(_GROUP_TAG) for group in bpy.data.node_groups):
-        return
-    for material in bpy.data.materials:
+def clear_workbench_preview(objects=None):
+    """Remove legacy checker nodes that could leak into Solid Texture shading."""
+    materials = (tuple(bpy.data.materials) if objects is None else {
+        slot.material for obj in objects for slot in obj.material_slots if slot.material is not None
+    })
+    for material in materials:
         tree = material.node_tree
         if tree is None or not material.is_editable:
             continue
         for node in tuple(tree.nodes):
             if node.get(_NODE_TAG):
                 _remove(tree.nodes, node)
+    for group in tuple(bpy.data.node_groups):
+        if group.get(_GROUP_TAG) and group.users == 0:
+            bpy.data.node_groups.remove(group)
+
+
+def clear():
+    from . import checker_shader
+    checker_shader.clear()
+    clear_workbench_preview()
 
 
 def needs_preview(obj):
     if obj.data.uv_layers.active is None:
         return False
+    from . import checker_shader
+    uv_name = obj.data.uv_layers.active.name
     for slot in obj.material_slots:
         material = slot.material
         tree = material.node_tree if material and material.use_nodes and material.is_editable else None
-        if tree is not None and not any(node.get(_NODE_TAG) for node in tree.nodes):
+        if tree is not None and not checker_shader.has_preview(material, uv_name):
             return True
     return False
 
 
-def refresh(objects, prefs):
-    materials = {slot.material for obj in objects if obj.data.uv_layers.active is not None
-                 for slot in obj.material_slots if slot.material is not None}
-    if not materials:
-        return
-    image = _image(prefs)
-    group = next((group for group in bpy.data.node_groups if group.get(_GROUP_TAG)), None)
-    if group is None:
-        group = bpy.data.node_groups.new('.UVMM Workbench Checker', 'ShaderNodeTree')
-        group[_GROUP_TAG] = True
-    texture = group.nodes.get(_TEXTURE_NAME)
-    if texture is None or texture.type != 'TEX_IMAGE':
-        texture = group.nodes.new('ShaderNodeTexImage')
-        texture.name = _TEXTURE_NAME
-    if group.nodes.active != texture:
-        group.nodes.active = texture
-    if texture.image != image:
-        texture.image = image
-    for material in materials:
-        tree = material.node_tree if material.use_nodes and material.is_editable else None
-        if tree is None:
+def surface_slots(obj, all_faces=False, native=False):
+    """Material slots that still need GPU checker coverage in Material Preview."""
+    if not obj.material_slots:
+        return (0,)
+    if all_faces:
+        from . import checker_shader
+        return tuple(index for index, slot in enumerate(obj.material_slots)
+                     if not native or not checker_shader.has_preview(slot.material, obj.data.uv_layers.active.name))
+    return tuple(index for index, slot in enumerate(obj.material_slots)
+                 if slot.material is None or not slot.material.use_nodes
+                 or slot.material.node_tree is None or not slot.material.is_editable)
+
+
+def _ensure_default_materials(objects):
+    """Keep a normal editable material on unassigned meshes after preview ends."""
+    for obj in objects:
+        if (obj.type != 'MESH' or obj.data.uv_layers.active is None
+                or not obj.is_editable or not obj.data.is_editable):
             continue
-        nodes = tree.nodes
-        node = next((node for node in nodes if node.get(_NODE_TAG)), None)
-        if node is None:
-            previous = nodes.active
-            # Workbench follows the active group into its texture node. Using
-            # a group preserves the source tree's separate active-texture flag.
-            node = nodes.new('ShaderNodeGroup')
-            node.node_tree = group
-            node.name = '.UVMM Viewport Checker'
-            node.label = 'UV 棋盘格预览'
-            node.hide = True
-            node.select = False
-            node[_NODE_TAG] = True
-            node['uvmm_checker_previous_node'] = previous.name if previous is not None else ''
-        if nodes.active != node:
-            nodes.active = node
+        missing = [slot for slot in obj.material_slots if slot.material is None]
+        if obj.material_slots and not missing:
+            continue
+        material = bpy.data.materials.new('材质')
+        material.use_nodes = True
+        if not obj.material_slots:
+            obj.data.materials.append(material)
+        else:
+            for slot in missing:
+                slot.material = material
+
+
+def refresh(objects, prefs):
+    from . import checker_shader
+    objects = tuple(objects)
+    if prefs.uv_show_checker:
+        _ensure_default_materials(objects)
+    _image(prefs)
+    clear_workbench_preview(objects)
+    checker_shader.refresh(objects, prefs)

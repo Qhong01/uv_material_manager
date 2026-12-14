@@ -14,9 +14,6 @@ class VIEW3D_PT_ModelChecker(bpy.types.Panel):
 
     def draw(self, context):
         state = context.scene.model_checker_state
-        addon = context.preferences.addons.get(__package__.split('.')[0])
-        if addon is not None:
-            self.layout.row(align=True).prop(addon.preferences, 'uv_display_mode', expand=True)
         grid = self.layout.grid_flow(row_major=True, columns=3, even_columns=True, even_rows=True, align=True)
         features = (
             ("多边面", "mesh.model_checker_check_ngons", None, 'NGONS'),

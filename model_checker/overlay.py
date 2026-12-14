@@ -21,15 +21,23 @@ def _surface_shader():
     varying = gpu.types.GPUStageInterfaceInfo('uvmm_surface')
     varying.smooth('VEC3', 'viewNormal')
     varying.smooth('VEC2', 'checks')
+    varying.smooth('VEC2', 'surfaceUV')
+    varying.flat('FLOAT', 'checkerFace')
     info = gpu.types.GPUShaderCreateInfo()
     info.vertex_in(0, 'VEC3', 'position')
     info.vertex_in(1, 'VEC3', 'normal')
     info.vertex_in(2, 'VEC2', 'metrics')
+    info.vertex_in(3, 'VEC2', 'uv')
+    info.vertex_in(4, 'FLOAT', 'checkerMask')
     info.vertex_out(varying)
     info.push_constant('MAT4', 'projection')
     info.push_constant('MAT3', 'normalMatrix')
+    info.push_constant('FLOAT', 'showChecker')
+    info.push_constant('FLOAT', 'limitFaces')
+    info.sampler(0, 'FLOAT_2D', 'checkerImage')
     info.typedef_source('''struct UVMMStyle {
         vec4 fronts; vec4 backs; vec4 heatBase; vec4 heatMax; vec4 heat;
+        vec4 checkerA; vec4 checkerB; vec4 checkerSettings;
     };''')
     info.uniform_buf(0, 'UVMMStyle', 'style')
     info.fragment_out(0, 'VEC4', 'color')
@@ -38,8 +46,11 @@ def _surface_shader():
         gl_Position.z -= 0.000001 * gl_Position.w;
         viewNormal = normalMatrix * normal;
         checks = metrics;
+        surfaceUV = uv;
+        checkerFace = checkerMask;
     }''')
     info.fragment_source('''void main() {
+        if (showChecker > .5 && limitFaces > .5 && checkerFace < .5) discard;
         vec4 diagnostic = vec4(0.0);
         if (style.heat.z > 0.5) {
             float amount = clamp((checks.x - style.heat.x) / max(1e-6, 1.0 - style.heat.x), 0.0, 1.0);
@@ -54,16 +65,70 @@ def _surface_shader():
             if (checks.y >= .5) diagnostic = style.backs;
             else if (style.heat.z < .5) diagnostic = style.fronts;
         }
-        if (diagnostic.a < 1e-6) discard;
+        bool checker = showChecker > .5 && checkerFace > .5;
+        if (!checker && diagnostic.a < 1e-6) discard;
         vec3 n = normalize(viewNormal);
         if (!gl_FrontFacing) n = -n;
         float light = .40 + .60 * max(0.0, dot(n, normalize(vec3(-.35, .5, 1.0))));
-        color = vec4(diagnostic.rgb * light, diagnostic.a);
+        if (checker) {
+            vec3 base;
+            if (style.checkerSettings.z > .5) {
+                vec2 p = surfaceUV * style.checkerSettings.x;
+                vec2 width = max(fwidth(p), vec2(1e-5));
+                vec2 integral = 2.0 * (abs(fract((p - .5 * width) * .5) - .5)
+                                    - abs(fract((p + .5 * width) * .5) - .5)) / width;
+                float square = clamp(.5 - .5 * integral.x * integral.y, 0.0, 1.0);
+                base = mix(style.checkerA.rgb, style.checkerB.rgb, square);
+                base = mix(vec3(.38), base, style.checkerSettings.y);
+            } else base = texture(checkerImage, fract(surfaceUV)).rgb;
+            color = vec4(mix(base, diagnostic.rgb, diagnostic.a) * light, 1.0);
+        } else color = vec4(diagnostic.rgb * light, diagnostic.a);
     }''')
     return gpu.shader.create_from_info(info)
 
 
-def _surface_batch(obj, depsgraph, cached_indices):
+class _SurfaceChunks:
+    """Keep unchanged fallback geometry on the GPU, including UV seams."""
+
+    def __init__(self):
+        self.chunks = []
+        self.last_rebuilt = 0
+        self.format = gpu.types.GPUVertFormat()
+        for name, size in (('position', 3), ('normal', 3), ('metrics', 2), ('uv', 2), ('checkerMask', 1)):
+            self.format.attr_add(id=name, comp_type='F32', len=size, fetch_mode='FLOAT')
+
+    def update(self, triangles, packed):
+        previous = self.chunks
+        self.chunks = []
+        self.last_rebuilt = 0
+        for index, start in enumerate(range(0, len(triangles), 4096)):
+            topology = triangles[start:start + 4096]
+            old = previous[index] if index < len(previous) else None
+            same_topology = old is not None and np.array_equal(topology, old[0])
+            if same_topology:
+                loop_ids, indices = old[1], old[2]
+            else:
+                loop_ids, local = np.unique(topology.ravel(), return_inverse=True)
+                indices = gpu.types.GPUIndexBuf(type='TRIS', seq=local.reshape((-1, 3)).astype(np.int32))
+            data = packed[loop_ids]
+            if same_topology and np.array_equal(data, old[3]):
+                self.chunks.append(old)
+                continue
+            vertices = gpu.types.GPUVertBuf(self.format, len(loop_ids))
+            for name, left, right in (('position', 0, 3), ('normal', 3, 6),
+                                      ('metrics', 6, 8), ('uv', 8, 10)):
+                vertices.attr_fill(id=name, data=data[:, left:right])
+            vertices.attr_fill(id='checkerMask', data=data[:, 10])
+            batch = gpu.types.GPUBatch(type='TRIS', buf=vertices, elem=indices)
+            self.chunks.append((topology.copy(), loop_ids, indices, data, batch))
+            self.last_rebuilt += 1
+
+    def draw(self, shader):
+        for chunk in self.chunks:
+            chunk[4].draw(shader)
+
+
+def _surface_batch(obj, depsgraph, cached_indices, slots=()):
     from . import native_preview
 
     evaluated = obj.evaluated_get(depsgraph)
@@ -78,17 +143,35 @@ def _surface_batch(obj, depsgraph, cached_indices):
         if not count:
             return None, None
         bulk = native_preview._bulk
-        corners = bulk(mesh.loops, 'vertex_index', count, np.int32)
+        corner_attribute = mesh.attributes.get('.corner_vert')
+        corners = (bulk(corner_attribute.data, 'value', count, np.int32)
+                   if corner_attribute is not None else bulk(mesh.loops, 'vertex_index', count, np.int32))
         triangles = bulk(mesh.loop_triangles, 'loops', (len(mesh.loop_triangles), 3), np.int32)
         if obj.mode == 'EDIT':
-            hidden = bulk(mesh.polygons, 'hide', len(mesh.polygons), np.bool_)
-            if np.any(hidden):
+            hide_attribute = mesh.attributes.get('.hide_poly')
+            hidden = (bulk(hide_attribute.data, 'value', len(mesh.polygons), np.bool_)
+                      if hide_attribute is not None else None)
+            if hidden is not None and np.any(hidden):
                 faces = bulk(mesh.loop_triangles, 'polygon_index', len(triangles), np.int32)
                 triangles = triangles[~hidden[faces]]
         if not len(triangles):
             return None, None
         coordinates = bulk(mesh.vertices, 'co', (len(mesh.vertices), 3), np.float32)
         metrics = np.zeros((count, 2), dtype=np.float32)
+        uv = np.zeros((count, 2), dtype=np.float32)
+        checker_mask = np.zeros(count, dtype=np.float32)
+        if slots:
+            active_uv = mesh.uv_layers.get(obj.data.uv_layers.active.name)
+            if active_uv is not None:
+                uv = bulk(active_uv.uv, 'vector', (count, 2), np.float32)
+            if slots == tuple(range(max(1, len(obj.material_slots)))):
+                checker_mask.fill(1.0)
+            else:
+                material_attribute = mesh.attributes.get('material_index')
+                face_slots = (bulk(material_attribute.data, 'value', len(mesh.polygons), np.int32)
+                              if material_attribute is not None else np.zeros(len(mesh.polygons), dtype=np.int32))
+                checker_faces = np.isin(face_slots, slots).astype(np.float32)
+                checker_mask = np.repeat(checker_faces, bulk(mesh.polygons, 'loop_total', len(mesh.polygons), np.int32))
         for column, name in enumerate((native_preview.STRETCH, native_preview.FLIPPED)):
             attr = mesh.attributes.get(name)
             if attr is None:
@@ -98,69 +181,100 @@ def _surface_batch(obj, depsgraph, cached_indices):
                 metrics[:, column] = values[corners]
             elif attr.domain == 'CORNER' and len(values) == count:
                 metrics[:, column] = values
-        old_triangles, indices = cached_indices or (None, None)
-        if not np.array_equal(triangles, old_triangles):
-            indices = gpu.types.GPUIndexBuf(type='TRIS', seq=triangles)
-        vertex_format = gpu.types.GPUVertFormat()
-        vertex_format.attr_add(id='position', comp_type='F32', len=3, fetch_mode='FLOAT')
-        vertex_format.attr_add(id='normal', comp_type='F32', len=3, fetch_mode='FLOAT')
-        vertex_format.attr_add(id='metrics', comp_type='F32', len=2, fetch_mode='FLOAT')
-        vertices = gpu.types.GPUVertBuf(vertex_format, count)
-        vertices.attr_fill(id='position', data=coordinates[corners])
-        vertices.attr_fill(id='normal', data=bulk(mesh.corner_normals, 'vector', (count, 3), np.float32))
-        vertices.attr_fill(id='metrics', data=metrics)
-        batch = gpu.types.GPUBatch(type='TRIS', buf=vertices, elem=indices)
-        return batch, (triangles, indices)
+        normals = bulk(mesh.corner_normals, 'vector', (count, 3), np.float32)
+        packed = np.concatenate((coordinates[corners], normals, metrics, uv, checker_mask[:, None]), axis=1)
+        batch = cached_indices if isinstance(cached_indices, _SurfaceChunks) else _SurfaceChunks()
+        batch.update(triangles, packed)
+        return batch, batch
     finally:
         if temporary:
             evaluated.to_mesh_clear()
 
 
+def _surface_draw_flags(state, shading_type):
+    """Keep metric overlays available in Solid while reserving checker fill for material preview."""
+    material_mode_enabled = state.uv_display_mode == 'MATERIAL'
+    show_metrics = (material_mode_enabled or state.uv_show_checker) and (
+        state.uv_show_stretch or state.uv_show_orientation
+    )
+    show_checker = state.uv_show_checker and shading_type == 'MATERIAL'
+    return show_metrics, show_checker
+
+
 def _draw_surface_checks(context, scene, state):
+    from . import checker_texture
     cache_key = (scene.as_pointer(), 'surface')
+    shading_type = context.space_data.shading.type
+    show_metrics, show_checker = _surface_draw_flags(state, shading_type)
     material = state.uv_display_mode == 'MATERIAL'
-    show_metrics = material and (state.uv_show_stretch or state.uv_show_orientation)
-    if not show_metrics:
+    if not show_metrics and not show_checker:
         _DRAW_CACHE.pop(cache_key, None)
         return
-    if context.space_data.shading.type not in {'SOLID', 'MATERIAL'}:
+    if shading_type not in {'SOLID', 'MATERIAL'}:
         return
     addon = context.preferences.addons.get(__package__.split('.')[0])
     if addon is None:
         return
     prefs = addon.preferences
+    objects = tuple(obj for obj in context.visible_objects
+                    if obj.type == 'MESH' and obj.data.uv_layers.active is not None
+                    and obj.visible_get(view_layer=context.view_layer, viewport=context.space_data))
+    if show_checker:
+        objects = tuple(obj for obj in objects
+                        if checker_texture.surface_slots(obj, all_faces=True, native=True))
+    if not objects:
+        return
     cached = _DRAW_CACHE.get(cache_key)
     if cached is None:
         cached = {'shader': _surface_shader(), 'batches': {}}
         _DRAW_CACHE[cache_key] = cached
     shader = cached['shader']
     batches = cached['batches']
+    fronts = tuple(prefs.uv_material_front_color) if material else (*prefs.uv_orientation_front_color, 0.0)
+    backs = tuple(prefs.uv_material_back_color) if material else (*prefs.uv_orientation_back_color, prefs.uv_orientation_opacity)
+    heat_base = tuple(prefs.uv_material_base_color) if material else (*prefs.uv_stretch_base_color, 0.0)
+    heat_max = tuple(prefs.uv_material_max_color) if material else (*prefs.uv_stretch_max_color, prefs.uv_stretch_opacity)
     style = np.array((
-        tuple(prefs.uv_material_front_color), tuple(prefs.uv_material_back_color),
-        tuple(prefs.uv_material_base_color), tuple(prefs.uv_material_max_color),
+        fronts, backs, heat_base, heat_max,
         (prefs.uv_stretch_threshold, prefs.uv_stretch_strength,
          float(show_metrics and state.uv_show_stretch), float(show_metrics and state.uv_show_orientation)),
+        (*prefs.uv_checker_color_a, 1.0), (*prefs.uv_checker_color_b, 1.0),
+        (prefs.uv_checker_density, prefs.uv_checker_opacity,
+         float(prefs.uv_checker_pattern == 'CLASSIC'), 0.0),
     ), dtype=np.float32)
     depsgraph = context.evaluated_depsgraph_get()
     shader.bind()
     style_buffer = gpu.types.GPUUniformBuf(style)
     shader.uniform_block('style', style_buffer)
+    shader.uniform_float('showChecker', float(show_checker))
+    shader.uniform_float('limitFaces', float(shading_type == 'MATERIAL'))
+    if show_checker:
+        image = next((image for image in bpy.data.images if image.get(checker_texture._IMAGE_TAG)), None)
+        if image is None:
+            return
+        shader.uniform_sampler('checkerImage', gpu.texture.from_image(image))
     gpu.state.depth_test_set('LESS_EQUAL')
     gpu.state.depth_mask_set(False)
     gpu.state.blend_set('ALPHA')
     try:
-        for obj in context.visible_objects:
+        for obj in objects:
             if obj.type != 'MESH' or not obj.visible_get(view_layer=context.view_layer, viewport=context.space_data):
                 continue
             active_uv = obj.data.uv_layers.active
             if active_uv is None:
                 continue
+            slots = checker_texture.surface_slots(
+                obj, all_faces=True, native=True) if show_checker else ()
+            if show_checker and not slots:
+                continue
+            if not show_metrics and not slots:
+                continue
             key = obj.session_uid
-            signature = (obj.data.session_uid, obj.mode, active_uv.name)
+            signature = (obj.data.session_uid, obj.mode, active_uv.name, slots)
             entry = batches.get(key)
             if entry is None or entry[0] != signature or entry[3]:
                 buffers = entry[2] if entry is not None and entry[0] == signature else None
-                batch, buffers = _surface_batch(obj, depsgraph, buffers)
+                batch, buffers = _surface_batch(obj, depsgraph, buffers, slots)
                 entry = signature, batch, buffers, False
                 batches[key] = entry
             if entry[1] is not None:
@@ -461,9 +575,11 @@ def _invalidate_overlay_cache(scene, depsgraph):
                 del batches[key]
             elif entry[0][0] in changed_ids and not entry[3]:
                 batches[key] = entry[0], entry[1], entry[2], True
-    if state.refresh_in_progress:
-        return
     state.overlay_cache_dirty = True
+    # The pending full refresh will inspect visibility and materials after
+    # the shading transition, outside this dependency-graph callback.
+    if state.refresh_in_progress or state.uv_display_full_refresh:
+        return
     from . import diagnostic
     if (state.uv_show_checker and not state.uv_display_full_refresh
             and bpy.context.scene == scene and bpy.context.view_layer is not None):
@@ -477,7 +593,7 @@ def _invalidate_overlay_cache(scene, depsgraph):
         return
 
     addon = bpy.context.preferences.addons.get(__package__.split('.')[0])
-    native_display = addon is not None and addon.preferences.uv_display_mode == 'MATERIAL'
+    native_display = addon is not None and diagnostic.uses_metric_attributes(addon.preferences)
     needs_refresh = False
     if visibility_event and not state.uv_display_full_refresh and bpy.context.scene == scene:
         for obj in diagnostic.visible_meshes(scene, bpy.context.view_layer):

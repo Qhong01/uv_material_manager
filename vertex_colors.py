@@ -223,6 +223,7 @@ COMMON_TOOL_ACTIONS = {
     'CLEAN_DUPLICATE_IMAGES': ('uvmm.clean_duplicate_images', '清理重复贴图'),
     'RELOAD_ALL_TEXTURES': ('material.reload_all_textures', '刷新全部贴图'),
     'CLEAN_DUPLICATE_MATERIALS': ('uvmm.clean_duplicate_materials', '清理重复材质'),
+    'CLEAN_OBJECT_SUFFIXES': ('uvmm.clean_object_suffixes', '清理模型后缀'),
     'MERGE_MATERIALS_BY_NAME': ('uvmm.merge_materials_by_name', '按名称合并材质'),
     'GENERATE_ALPHA': ('uvmm.generate_alpha', '生成 Alpha'),
     'TOGGLE_AUTO_LINK_TEXTURES': ('uvmm.toggle_auto_link_textures', '贴图自动连接'),
@@ -250,7 +251,7 @@ def _dispatch_common_tool(operator, context):
         if not isinstance(arguments, dict):
             raise ValueError('动作参数格式无效')
         target_operator = getattr(getattr(bpy.ops, namespace), operator_name)
-        return target_operator('INVOKE_DEFAULT', **arguments)
+        return target_operator('INVOKE_DEFAULT', True, **arguments)
     except (AttributeError, json.JSONDecodeError, RuntimeError, TypeError, ValueError) as exc:
         operator.report({'ERROR'}, f'{label}失败：{exc}')
         return {'CANCELLED'}
@@ -261,7 +262,7 @@ class UVMM_OT_CommonToolAction(bpy.types.Operator):
     bl_idname = 'wm.uvmm_common_tool_action'
     bl_label = 'UV 工具'
     bl_description = '执行常用工具；可通过 Blender 原生右键菜单设置快捷键'
-    bl_options = {'REGISTER'}
+    bl_options = {'INTERNAL'}
 
     action: EnumProperty(items=_COMMON_TOOL_ACTION_ITEMS, options={'HIDDEN'})
     arguments_json: StringProperty(default='{}', options={'HIDDEN'})
@@ -281,7 +282,7 @@ class UVMM_OT_LegacyCommonToolAction(bpy.types.Operator):
     """Keep shortcut bindings created before the Window-map proxy was added."""
     bl_idname = 'view3d.uvmm_common_tool_action'
     bl_label = 'UV 工具（旧快捷键兼容）'
-    bl_options = {'REGISTER'}
+    bl_options = {'INTERNAL'}
 
     action: EnumProperty(items=_COMMON_TOOL_ACTION_ITEMS, options={'HIDDEN'})
     arguments_json: StringProperty(default='{}', options={'HIDDEN'})
@@ -514,4 +515,3 @@ def unregister():
     del bpy.types.Scene.uvmm_vertex_color
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)
-

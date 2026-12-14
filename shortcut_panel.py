@@ -85,6 +85,8 @@ GROUPS = {
          'NONE', {}, {'action': 'RELOAD_ALL_TEXTURES'}),
         ('清理重复材质', 'Window', 'wm.uvmm_common_tool_action',
          'NONE', {}, {'action': 'CLEAN_DUPLICATE_MATERIALS'}),
+        ('清理模型后缀', 'Window', 'wm.uvmm_common_tool_action',
+         'NONE', {}, {'action': 'CLEAN_OBJECT_SUFFIXES'}),
         ('按名称合并材质', 'Window', 'wm.uvmm_common_tool_action',
          'NONE', {}, {'action': 'MERGE_MATERIALS_BY_NAME'}),
         ('生成 Alpha', 'Window', 'wm.uvmm_common_tool_action',
@@ -716,4 +718,3 @@ def unregister():
             bpy.utils.unregister_class(cls)
         except RuntimeError:
             pass
-

@@ -819,11 +819,15 @@ def transform_requires_stretch_refresh(mesh, matrix_values, show_stretch):
     return not stored_matrix or not _conformal_delta(stored_matrix, matrix_values)
 
 
+def uses_metric_attributes(prefs):
+    return getattr(prefs, 'uv_display_mode', 'CLASSIC') == 'MATERIAL' or prefs.uv_show_checker
+
+
 def _ensure_preview(obj, prefs, force_update=False):
     from . import native_preview
     mesh = obj.data
     active_uv = mesh.uv_layers.active
-    native_enabled = getattr(prefs, 'uv_display_mode', 'CLASSIC') == 'MATERIAL'
+    native_enabled = uses_metric_attributes(prefs)
     if active_uv is not None and native_enabled:
         _remove_legacy_preview(obj)
         if mesh_has_diagnostic(mesh):
@@ -962,7 +966,7 @@ def refresh_timer():
             cursor = max(0, min(int(state.uv_display_refresh_cursor), len(scene_objects)))
             if prefs.uv_show_checker and cursor == 0:
                 checker_texture.refresh(visible_objects, prefs)
-            if cursor == 0 and (not active or getattr(prefs, 'uv_display_mode', 'CLASSIC') != 'MATERIAL'):
+            if cursor == 0 and (not active or not uses_metric_attributes(prefs)):
                 state.uv_mesh_states.clear()
                 state.uv_native_delta_key = ''
             deadline = time.perf_counter() + _REFRESH_BUDGET_SECONDS
@@ -1116,51 +1120,6 @@ def _edit_transform_active(window):
         getattr(operator, "bl_idname", "").startswith("TRANSFORM_OT_")
         for operator in window.modal_operators
     )
-
-
-def set_viewport_mode(context, enabled, display_color_type='VERTEX',
-                      shading_type='SOLID'):
-    if context.area is None or context.area.type != 'VIEW_3D' or context.scene is None:
-        return
-    state = context.scene.model_checker_state
-    shading = context.area.spaces.active.shading
-    if enabled:
-        desired_type = shading_type
-        if (shading.type != desired_type or shading.color_type != display_color_type) and not state.preview_shading_saved:
-            state.preview_area_pointer = str(context.area.as_pointer())
-            state.preview_shading_type = shading.type
-            state.preview_shading_color_type = shading.color_type
-            state.preview_shading_saved = True
-        shading.type = desired_type
-        shading.color_type = display_color_type
-        return
-    restore_viewport_mode(context.scene, context.area)
-
-
-def sync_viewport_mode(scene, enabled, display_color_type='VERTEX',
-                       shading_type='SOLID'):
-    """Update the viewport that entered diagnostics outside an operator context."""
-    state = scene.model_checker_state if hasattr(scene, 'model_checker_state') else None
-    if state is None or not state.preview_shading_saved:
-        return
-    if not enabled:
-        restore_viewport_mode(scene)
-        return
-    target_pointer = state.preview_area_pointer
-    manager = bpy.context.window_manager
-    if manager is None:
-        return
-    for window in manager.windows:
-        if window.screen is None:
-            continue
-        for area in window.screen.areas:
-            if area.type != 'VIEW_3D' or str(area.as_pointer()) != target_pointer:
-                continue
-            shading = area.spaces.active.shading
-            shading.type = shading_type
-            shading.color_type = display_color_type
-            area.tag_redraw()
-            return
 
 
 def remove_checker_previews():

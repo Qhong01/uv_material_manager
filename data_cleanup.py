@@ -711,6 +711,311 @@ class LinkWrapper:
             and self.link.to_node.inputs.values().index(self.link.to_socket) == other.link.to_node.inputs.values().index(other.link.to_socket)
 
 
+_OBJECT_DATA_COLLECTIONS = {
+    'MESH': 'meshes',
+    'CURVE': 'curves',
+    'SURFACE': 'curves',
+    'FONT': 'curves',
+    'META': 'metaballs',
+    'ARMATURE': 'armatures',
+    'LATTICE': 'lattices',
+    'LIGHT': 'lights',
+    'CAMERA': 'cameras',
+    'SPEAKER': 'speakers',
+    'LIGHT_PROBE': 'lightprobes',
+    'VOLUME': 'volumes',
+    'GREASEPENCIL': 'grease_pencils',
+    'GPENCIL': 'grease_pencils',
+    'CURVES': 'hair_curves',
+    'POINTCLOUD': 'pointclouds',
+}
+
+_NUMBERED_SUFFIX_RE = re.compile(r'(?:\.[0-9]{3,})+$')
+
+
+def _live_scene_collections():
+    live = set()
+    for scene in bpy.data.scenes:
+        root = scene.collection
+        if root is not None:
+            live.add(root)
+            live.update(root.children_recursive)
+    return live
+
+
+def _collect_dead_collections(live_collections):
+    """Return collections unreachable from any scene, instance, or live datablock."""
+    candidates = {
+        col for col in bpy.data.collections
+        if col not in live_collections and col.library is None and not col.use_fake_user
+    }
+    if not candidates:
+        return set()
+    col_refs = bpy.data.user_map(subset=candidates)
+    changed = True
+    while changed:
+        changed = False
+        for col in list(candidates):
+            refs = col_refs.get(col, set())
+            if any(ref is not col and ref not in candidates for ref in refs):
+                candidates.remove(col)
+                changed = True
+    return candidates
+
+
+def _collect_dead_objects(live_scene_objects, dead_collections):
+    """Return unreferenced objects not in any scene (including those in dead collections)."""
+    candidates = {
+        obj for obj in bpy.data.objects
+        if (
+            obj not in live_scene_objects
+            and obj.library is None
+            and obj.is_editable
+            and not obj.use_fake_user
+        )
+    }
+    if not candidates:
+        return set()
+    obj_refs = bpy.data.user_map(subset=candidates)
+    dead = set()
+    for obj in candidates:
+        refs = obj_refs.get(obj, set())
+        if all(ref is obj or ref in dead_collections for ref in refs):
+            dead.add(obj)
+    return dead
+
+
+def _data_collection_for_object(obj):
+    attr_name = _OBJECT_DATA_COLLECTIONS.get(obj.type)
+    if not attr_name:
+        return None
+    return getattr(bpy.data, attr_name, None)
+
+
+def _remove_dead_data_blocker(data_collection, target_data, base_name):
+    blocker = data_collection.get((base_name, None))
+    if (
+        blocker is None
+        or blocker == target_data
+        or blocker.library is not None
+        or not blocker.is_editable
+        or blocker.users != 0
+        or blocker.use_fake_user
+    ):
+        return False
+    refs = bpy.data.user_map(subset={blocker}).get(blocker, set())
+    if any(ref is not blocker for ref in refs):
+        return False
+    data_collection.remove(blocker)
+    return True
+
+
+def _purge_unused_orphan_meshes():
+    candidates = {
+        mesh for mesh in bpy.data.meshes
+        if mesh.library is None and mesh.is_editable and mesh.users == 0 and not mesh.use_fake_user
+    }
+    if not candidates:
+        return 0
+    mesh_refs = bpy.data.user_map(subset=candidates)
+    removed = 0
+    for mesh in list(candidates):
+        refs = mesh_refs.get(mesh, set())
+        if any(ref is not mesh for ref in refs):
+            continue
+        bpy.data.meshes.remove(mesh)
+        removed += 1
+    return removed
+
+
+def clean_object_name_suffixes(
+    context,
+    *,
+    selected_only=False,
+    only_mesh=False,
+    clean_data_names=True,
+    purge_orphans=True,
+):
+    """Strip .001-style suffixes from object names (and their datablocks) when unobstructed."""
+    live_scene_objects = {
+        obj for scene in bpy.data.scenes for obj in scene.objects
+    }
+    live_collections = _live_scene_collections()
+    dead_collections = _collect_dead_collections(live_collections)
+    dead_objects = _collect_dead_objects(live_scene_objects, dead_collections)
+
+    source_objects = context.selected_objects if selected_only else context.scene.objects
+    current_scene_objects = set(context.scene.objects)
+    targets = sorted(
+        (obj for obj in source_objects if not only_mesh or obj.type == 'MESH'),
+        key=lambda item: item.name,
+    )
+
+    renamed_objects = 0
+    renamed_data = 0
+    skipped_objects = 0
+    removed_object_blockers = 0
+    removed_data_blockers = 0
+    name_conflicts = []
+
+    for obj in targets:
+        match = _NUMBERED_SUFFIX_RE.search(obj.name)
+        if match is None:
+            continue
+        original_name = obj.name
+        base_name = original_name[:match.start()]
+        if not base_name:
+            continue
+        if not obj.is_editable:
+            skipped_objects += 1
+            if len(name_conflicts) < 3:
+                name_conflicts.append(f'{original_name}（物体只读）')
+            continue
+
+        obj.name = base_name
+        if obj.name == base_name:
+            renamed_objects += 1
+            continue
+        obj.name = original_name
+
+        blocker = bpy.data.objects.get((base_name, None))
+        if blocker is not None and blocker in dead_objects:
+            bpy.data.objects.remove(blocker, do_unlink=True)
+            dead_objects.discard(blocker)
+            removed_object_blockers += 1
+            blocker = None
+
+        if blocker is not None:
+            skipped_objects += 1
+            if len(name_conflicts) < 3:
+                where = '当前场景' if blocker in current_scene_objects else '其他场景或引用'
+                name_conflicts.append(f'{original_name}（原名 {base_name} 已被{where}占用）')
+            continue
+
+        obj.name = base_name
+        if obj.name == base_name:
+            renamed_objects += 1
+        else:
+            obj.name = original_name
+            skipped_objects += 1
+
+    if purge_orphans and dead_objects:
+        for dead_obj in list(dead_objects):
+            try:
+                bpy.data.objects.remove(dead_obj, do_unlink=True)
+                removed_object_blockers += 1
+            except ReferenceError:
+                pass
+        dead_objects.clear()
+
+    if clean_data_names:
+        processed_data = set()
+        for obj in targets:
+            data = obj.data
+            if data is None or data.library is not None or not data.is_editable:
+                continue
+            pointer = data.as_pointer()
+            if pointer in processed_data:
+                continue
+            processed_data.add(pointer)
+
+            match = _NUMBERED_SUFFIX_RE.search(data.name)
+            if match is None:
+                continue
+            original_data_name = data.name
+            base_data_name = original_data_name[:match.start()]
+            if not base_data_name:
+                continue
+
+            data.name = base_data_name
+            if data.name == base_data_name:
+                renamed_data += 1
+                continue
+            data.name = original_data_name
+
+            data_collection = _data_collection_for_object(obj)
+            if data_collection is not None and _remove_dead_data_blocker(
+                data_collection, data, base_data_name
+            ):
+                removed_data_blockers += 1
+                data.name = base_data_name
+                if data.name == base_data_name:
+                    renamed_data += 1
+                else:
+                    data.name = original_data_name
+
+    if purge_orphans:
+        removed_data_blockers += _purge_unused_orphan_meshes()
+
+    return {
+        'renamed_objects': renamed_objects,
+        'renamed_data': renamed_data,
+        'skipped_objects': skipped_objects,
+        'removed_object_blockers': removed_object_blockers,
+        'removed_data_blockers': removed_data_blockers,
+        'name_conflicts': name_conflicts,
+    }
+
+
+class UVMM_OT_CleanObjectSuffixes(Operator):
+    bl_idname = 'uvmm.clean_object_suffixes'
+    bl_label = '清理模型后缀'
+    bl_description = '清理物体及网格数据块末尾的 .001 等数字后缀，并自动释放残留的孤立/幽灵占用数据；真实重名物体会保留后缀'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    selected_only: BoolProperty(
+        name='仅处理选中物体',
+        description='开启时仅清理当前选中的物体；关闭时清理当前场景全部物体',
+        default=False,
+    )
+
+    only_mesh: BoolProperty(
+        name='仅处理网格物体',
+        description='开启时仅处理网格物体；关闭时同时处理空物体、曲线、骨骼等其他物体',
+        default=False,
+    )
+
+    clean_data_names: BoolProperty(
+        name='同步清理网格数据块后缀',
+        description='同步去掉物体底层网格等数据块名称末尾的 .001 后缀，防止导出或大纲展开时仍显示后缀',
+        default=True,
+    )
+
+    purge_orphans: BoolProperty(
+        name='清理残留孤立数据',
+        description='清理未在任何场景使用的孤立物体与网格数据块，避免删除后重新导入再次产生 .001 后缀',
+        default=True,
+    )
+
+    def draw(self, context):
+        layout = self.layout
+        layout.prop(self, 'selected_only')
+        layout.prop(self, 'only_mesh')
+        layout.prop(self, 'clean_data_names')
+        layout.prop(self, 'purge_orphans')
+
+    def execute(self, context):
+        result = clean_object_name_suffixes(
+            context,
+            selected_only=self.selected_only,
+            only_mesh=self.only_mesh,
+            clean_data_names=self.clean_data_names,
+            purge_orphans=self.purge_orphans,
+        )
+        summary = (
+            f"清理模型后缀完成：修正物体名 {result['renamed_objects']} 个、"
+            f"数据块名 {result['renamed_data']} 个，"
+            f"释放残留孤立物体 {result['removed_object_blockers']} 个、"
+            f"孤立网格 {result['removed_data_blockers']} 个"
+        )
+        if result['skipped_objects']:
+            summary += f"，跳过同名冲突或只读物体 {result['skipped_objects']} 个"
+        if result['name_conflicts']:
+            summary += '：' + '；'.join(result['name_conflicts'])
+        self.report({'INFO'}, summary)
+        return {'FINISHED'}
+
+
 class UVMM_OT_CleanDuplicateMaterials(Operator):
     bl_idname = 'uvmm.clean_duplicate_materials'
     bl_label = '清理材质'
@@ -723,15 +1028,8 @@ class UVMM_OT_CleanDuplicateMaterials(Operator):
         default=False,
     )
 
-    clean_object_suffixes: BoolProperty(
-        name='清理模型名称后缀',
-        description='清理当前场景网格物体名称末尾的 .001 等后缀，释放无引用旧物体占用的原名；仍在使用的同名物体会跳过',
-        default=False,
-    )
-
     def draw(self, context):
         self.layout.prop(self, 'remove_unused', text='清理未使用材质')
-        self.layout.prop(self, 'clean_object_suffixes')
 
     def execute(self, context):
         materials = bpy.data.materials
@@ -745,67 +1043,11 @@ class UVMM_OT_CleanDuplicateMaterials(Operator):
             before = len(materials)
             M_Cleaner.remove_unused_materials(materials=materials)
             removed_unused = before - len(materials)
-        renamed_objects = skipped_objects = removed_name_blockers = 0
-        name_conflicts = []
-        if self.clean_object_suffixes:
-            orphan_references = None
-            suffix = re.compile(r'(?:\.[0-9]{3,})+$')
-            for obj in sorted(context.scene.objects, key=lambda item: item.name):
-                if obj.type != 'MESH':
-                    continue
-                match = suffix.search(obj.name)
-                if match is None:
-                    continue
-                original_name = obj.name
-                name = original_name[:match.start()]
-                if not name:
-                    continue
-                # Ask Blender to resolve its actual ID namespace first.
-                # Name-only lookup also finds linked IDs from other libraries,
-                # which can legally share a name with a local object.
-                if obj.is_editable:
-                    obj.name = name
-                    if obj.name == name:
-                        renamed_objects += 1
-                        continue
-                    obj.name = original_name
-                blocker = bpy.data.objects.get((name, None))
-                if (obj.is_editable and blocker is not None and blocker.library is None
-                        and blocker.is_editable and blocker.users == 0
-                        and not blocker.use_fake_user and not blocker.users_collection):
-                    if orphan_references is None:
-                        # Constraint targets can have users == 0 while another
-                        # ID still references them. Check actual incoming links.
-                        candidates = {item for item in bpy.data.objects if item.users == 0}
-                        orphan_references = bpy.data.user_map(subset=candidates)
-                    if not orphan_references.get(blocker):
-                        bpy.data.objects.remove(blocker, do_unlink=False)
-                        blocker = None
-                        removed_name_blockers += 1
-                if not obj.is_editable or blocker is not None:
-                    skipped_objects += 1
-                    if len(name_conflicts) < 3:
-                        reason = f'原名 {name} 仍被占用' if blocker is not None else '物体只读'
-                        name_conflicts.append(f'{obj.name}（{reason}）')
-                    continue
-                obj.name = name
-                if obj.name == name:
-                    renamed_objects += 1
-                else:
-                    obj.name = original_name
-                    skipped_objects += 1
-        object_summary = (
-            f'，清理模型名称 {renamed_objects} 个，释放无引用旧物体 {removed_name_blockers} 个，'
-            f'跳过冲突或只读物体 {skipped_objects} 个'
-            if self.clean_object_suffixes else ''
-        )
-        if name_conflicts:
-            object_summary += '：' + '；'.join(name_conflicts)
         self.report(
             {'INFO'},
             f'清理材质完成：移除 {removed_slots} 个重复槽、{removed_duplicates} 个重复副本，'
             f'去掉数字后缀 {restored_names} 个，'
-            f'清理未使用材质 {removed_unused} 个{object_summary}',
+            f'清理未使用材质 {removed_unused} 个',
         )
         return {'FINISHED'}
 
@@ -846,6 +1088,7 @@ class UVMM_OT_CleanDuplicateImages(Operator):
 
 
 _OPERATOR_CLASSES = (
+    UVMM_OT_CleanObjectSuffixes,
     UVMM_OT_CleanDuplicateMaterials,
     UVMM_OT_MergeMaterialsByName,
     UVMM_OT_CleanDuplicateImages,

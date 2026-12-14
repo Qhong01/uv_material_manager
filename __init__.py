@@ -102,6 +102,10 @@ if "modeling_tools" in locals():
         importlib.reload(vertex_colors)
     else:
         from . import vertex_colors
+    if "sculpt_transform_shortcuts" in locals():
+        importlib.reload(sculpt_transform_shortcuts)
+    else:
+        from . import sculpt_transform_shortcuts
 else:
     from . import workspace
     from . import utils
@@ -125,6 +129,7 @@ else:
     from . import alpha_generator
     from . import texture_auto_link
     from . import vertex_colors
+    from . import sculpt_transform_shortcuts
 
 from .material_manager import MaterialTemplateManager
 
@@ -137,6 +142,12 @@ class UVMM_AddonPreferences(AddonPreferences):
         description="拖入着色器编辑器时按文件名识别并连接贴图",
         default=True,
         update=texture_auto_link._save_preferences,
+    )
+    sculpt_transform_shortcuts_enabled: BoolProperty(
+        name="雕刻变换快捷键",
+        description="在雕刻模式的原生变换工具中启用 G、R、S 变换；按住 Alt 用左键拖动中心小圆，仅在视图平面内移动枢轴",
+        default=True,
+        update=sculpt_transform_shortcuts.update_shortcuts,
     )
     __annotations__.update(texture_auto_link.preference_properties())
 
@@ -270,6 +281,7 @@ def register():
     safe_register_class(UVMM_AddonPreferences)
     workspace.register()
     utils.register()
+    sculpt_transform_shortcuts.register()
     uv_manager.register()
     object_mode_uv.register()
     material_manager.register()
@@ -309,6 +321,7 @@ def unregister():
     data_cleanup.unregister()
     smart_edge.unregister()
     smart_vertex.unregister()
+    sculpt_transform_shortcuts.unregister()
     quick_mirror.unregister()
     edge_rail_rotate.unregister()
     modifier_manager.unregister()
@@ -324,4 +337,3 @@ if __name__ == "__main__":
 
 if _restore_addon_after_module_reload:
     register()
-

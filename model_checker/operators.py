@@ -540,58 +540,29 @@ class MC_OT_check_isolated_vertices(bpy.types.Operator):
         return {'FINISHED'}
 
 
-def _update_operator_feature(self, feature):
-    if self.uv_controls_initializing or self.uv_display_mode != 'CLASSIC' or not getattr(self, feature):
-        return
-    self.uv_controls_initializing = True
-    try:
-        if feature == 'uv_show_checker':
-            self.uv_show_stretch = self.uv_show_orientation = False
-        else:
-            self.uv_show_checker = False
-    finally:
-        self.uv_controls_initializing = False
-
-
-def _operator_stretch(self, context):
-    _update_operator_feature(self, 'uv_show_stretch')
-
-
-def _operator_orientation(self, context):
-    _update_operator_feature(self, 'uv_show_orientation')
-
-
-def _operator_checker(self, context):
-    _update_operator_feature(self, 'uv_show_checker')
-
-
-def _operator_display_mode(self, context):
-    if self.uv_controls_initializing:
-        return
-    if self.uv_display_mode == 'CLASSIC' and (self.uv_show_stretch or self.uv_show_orientation):
-        self.uv_show_checker = False
-
-
 def _capture_uv_display(operator, prefs):
     operator.uv_controls_initializing = True
     try:
-        for name in ('uv_display_mode','uv_show_stretch','uv_show_orientation','uv_show_checker'):
+        operator.uv_display_mode = 'MATERIAL'
+        for name in ('uv_show_stretch','uv_show_orientation','uv_show_checker'):
             setattr(operator,name,getattr(prefs,name))
     finally:
         operator.uv_controls_initializing = False
 
 
-def _apply_uv_display(operator, prefs, context):
+def _apply_uv_display(operator, prefs, context, *, prepare_preview=True):
     prefs.uv_mode_normalizing = True
     try:
-        for name in ('uv_display_mode','uv_show_stretch','uv_show_orientation','uv_show_checker'):
+        prefs.uv_display_mode = 'MATERIAL'
+        for name in ('uv_show_stretch','uv_show_orientation','uv_show_checker'):
             setattr(prefs,name,getattr(operator,name))
     finally:
         prefs.uv_mode_normalizing = False
     from . import _update_scene_overlay
     _update_scene_overlay(prefs, context)
-    from . import native_preview
-    native_preview.prepare_display(context,prefs)
+    if prepare_preview:
+        from . import native_preview
+        native_preview.prepare_display(context,prefs)
 
 
 class MC_OT_toggle_uv_overlay(bpy.types.Operator):
@@ -601,17 +572,17 @@ class MC_OT_toggle_uv_overlay(bpy.types.Operator):
     bl_options = {'REGISTER', 'UNDO'}
     uv_controls_initializing: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
     uv_display_mode: EnumProperty(name='显示方式', items=(
-        ('CLASSIC','实体',''),('MATERIAL','材质','')), default='MATERIAL', update=_operator_display_mode)
-    uv_show_stretch: BoolProperty(name='拉伸', default=False, update=_operator_stretch)
-    uv_show_orientation: BoolProperty(name='正反', default=False, update=_operator_orientation)
-    uv_show_checker: BoolProperty(name='棋盘格', default=False, update=_operator_checker)
+        ('CLASSIC','实体',''),('MATERIAL','材质','')), default='MATERIAL')
+    uv_show_stretch: BoolProperty(name='拉伸', default=False)
+    uv_show_orientation: BoolProperty(name='正反', default=False)
+    uv_show_checker: BoolProperty(name='棋盘格', default=False)
 
     feature: EnumProperty(
         name="UV 显示项",
         items=(
             ('uv_show_stretch', "UV 拉伸", "切换 UV 拉伸热力图"),
             ('uv_show_boundaries', "UV 分界边", "切换 UV 分界边"),
-            ('uv_show_checker', "棋盘格", "使用已有可编辑材质在实体视图显示 UV 棋盘格"),
+            ('uv_show_checker', "棋盘格", "在材质预览显示 UV 棋盘格；实体模式不显示棋盘格"),
             ('uv_show_orientation', "UV 正反", "切换 UV 正反显示"),
         ),
     )
@@ -749,13 +720,15 @@ class MC_OT_uv_checks(bpy.types.Operator):
     bl_idname = "mesh.model_checker_uv_checks"
     bl_label = "UV 综合检查"
     bl_description = "切换 UV 拉伸、正反和棋盘格；左下角可分别勾选这三项"
+    # Blender's Adjust Last Operation panel uses this operator's own registered
+    # properties, then rolls back and re-executes it when a control changes.
     bl_options = {'REGISTER', 'UNDO'}
     uv_controls_initializing: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
     uv_display_mode: EnumProperty(name='显示方式', items=(
-        ('CLASSIC','实体',''),('MATERIAL','材质','')), default='MATERIAL', update=_operator_display_mode)
-    uv_show_stretch: BoolProperty(name='拉伸', default=False, update=_operator_stretch)
-    uv_show_orientation: BoolProperty(name='正反', default=False, update=_operator_orientation)
-    uv_show_checker: BoolProperty(name='棋盘格', default=False, update=_operator_checker)
+        ('CLASSIC','实体',''),('MATERIAL','材质','')), default='MATERIAL')
+    uv_show_stretch: BoolProperty(name='拉伸', default=False)
+    uv_show_orientation: BoolProperty(name='正反', default=False)
+    uv_show_checker: BoolProperty(name='棋盘格', default=False)
     enabled: BoolProperty(default=True, options={'HIDDEN'})
 
     @classmethod
@@ -773,7 +746,7 @@ class MC_OT_uv_checks(bpy.types.Operator):
     def _prepare(self, prefs):
         self.uv_controls_initializing = True
         try:
-            self.uv_display_mode = 'MATERIAL' if self.enabled else prefs.uv_display_mode
+            self.uv_display_mode = 'MATERIAL'
             self.uv_show_stretch = self.uv_show_orientation = self.uv_show_checker = self.enabled
         finally:
             self.uv_controls_initializing = False
@@ -785,11 +758,15 @@ class MC_OT_uv_checks(bpy.types.Operator):
         prefs = _read_preferences(context)
         if prefs is None:
             return {'CANCELLED'}
-        if not self.properties.is_property_set('uv_display_mode'):
+        is_redo = self.properties.is_property_set('uv_display_mode')
+        if not is_redo:
             if not self.properties.is_property_set('enabled'):
                 self.enabled = not any((prefs.uv_show_stretch, prefs.uv_show_orientation, prefs.uv_show_checker))
             self._prepare(prefs)
-        _apply_uv_display(self, prefs, context)
+        # F9 changes these operator properties and Blender re-executes this
+        # operator after restoring its undo snapshot. Reapply the current
+        # properties on every redo so the restored scene gets a fresh preview.
+        _apply_uv_display(self, prefs, context, prepare_preview=not is_redo)
         _tag_viewports(context)
         active = any((prefs.uv_show_stretch, prefs.uv_show_orientation, prefs.uv_show_checker))
         self.report({'INFO'}, "UV 综合检查已开启，可在左下角选择显示项" if active else "UV 综合检查已关闭")
@@ -901,11 +878,8 @@ def _draw_native_colors(layout, prefs, stretch):
 
 
 def _draw_uv_display_controls(layout, prefs):
-    layout.row(align=True).prop(prefs, 'uv_display_mode', expand=True)
     row = layout.row(align=True)
     row.prop(prefs, 'uv_show_stretch', text='拉伸')
     row.prop(prefs, 'uv_show_orientation', text='正反')
     row.prop(prefs, 'uv_show_checker', text='棋盘格')
-    if prefs.uv_display_mode == 'CLASSIC':
-        layout.label(text='实体模式：棋盘格与拉伸、正反互斥', icon='INFO')
 
