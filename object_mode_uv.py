@@ -13,7 +13,6 @@ from gpu_extras.batch import batch_for_shader
 
 
 _DRAW_HANDLE = None
-_VIEW_DRAW_HANDLE = None
 _SHADER_UNIFORM = None
 _SHADER_POINT = None
 _GPU_MESH_CACHE = {}
@@ -457,7 +456,19 @@ def _build_cached_mesh_batches(obj, mesh, layer, selection_indices, mode, shader
     return tuple(built)
 
 
-def _draw_uv_view_overlay():
+def _uv_to_pixel_transform(region):
+    origin = region.view2d.region_to_view(0, 0)
+    top_right = region.view2d.region_to_view(region.width, region.height)
+    span_x = float(top_right[0]) - float(origin[0])
+    span_y = float(top_right[1]) - float(origin[1])
+    if abs(span_x) < 1e-6 or abs(span_y) < 1e-6:
+        return None
+    scale_x = float(region.width) / span_x
+    scale_y = float(region.height) / span_y
+    return float(origin[0]), float(origin[1]), scale_x, scale_y
+
+
+def _draw_uv_overlay():
     context = bpy.context
     area = getattr(context, "area", None)
     region = getattr(context, "region", None)
@@ -472,93 +483,78 @@ def _draw_uv_view_overlay():
     selection = _read_selection(settings)
     select_mode = settings.select_mode
     selection_raw = settings.selection_json
+    transform = _uv_to_pixel_transform(region)
+    previous_blend = gpu.state.blend_get()
+    previous_depth = gpu.state.depth_test_get()
     try:
         shader, point_shader = _get_shaders(need_point=(select_mode == 'VERTEX'))
         gpu.state.blend_set('ALPHA')
-        active_keys = set()
-        for obj, mesh, layer in _selected_uv_meshes(context):
-            cache_key = (mesh.as_pointer(), layer.name)
-            active_keys.add(cache_key)
-            sig = (
-                len(mesh.loops),
-                len(mesh.polygons),
-                select_mode,
-                selection_raw,
-                _UV_CACHE_GEN,
-            )
-            cached = _GPU_MESH_CACHE.get(cache_key)
-            if cached is None or cached.get("sig") != sig:
-                batches = _build_cached_mesh_batches(
-                    obj, mesh, layer,
-                    selection.get(_selection_key(obj, layer), ()),
-                    select_mode, shader, point_shader,
-                )
-                cached = {"sig": sig, "batches": batches}
-                _GPU_MESH_CACHE[cache_key] = cached
-            else:
-                batches = cached["batches"]
+        gpu.state.depth_test_set('NONE')
 
-            for primitive, batch, color, point_size in batches:
-                if primitive == 'POINTS':
-                    if point_shader is None:
-                        continue
-                    point_shader.bind()
-                    point_shader.uniform_float('color', color)
-                    gpu.state.point_size_set(point_size)
-                    batch.draw(point_shader)
-                else:
-                    shader.bind()
-                    shader.uniform_float('color', color)
-                    batch.draw(shader)
+        if transform is not None:
+            origin_x, origin_y, scale_x, scale_y = transform
+            active_keys = set()
+            with gpu.matrix.push_pop():
+                gpu.matrix.translate((-origin_x * scale_x, -origin_y * scale_y, 0.0))
+                gpu.matrix.scale((scale_x, scale_y, 1.0))
+                for obj, mesh, layer in _selected_uv_meshes(context):
+                    cache_key = (mesh.as_pointer(), layer.name)
+                    active_keys.add(cache_key)
+                    sig = (
+                        len(mesh.loops),
+                        len(mesh.polygons),
+                        select_mode,
+                        selection_raw,
+                        _UV_CACHE_GEN,
+                    )
+                    cached = _GPU_MESH_CACHE.get(cache_key)
+                    if cached is None or cached.get("sig") != sig:
+                        batches = _build_cached_mesh_batches(
+                            obj, mesh, layer,
+                            selection.get(_selection_key(obj, layer), ()),
+                            select_mode, shader, point_shader,
+                        )
+                        cached = {"sig": sig, "batches": batches}
+                        _GPU_MESH_CACHE[cache_key] = cached
+                    else:
+                        batches = cached["batches"]
 
-        if len(_GPU_MESH_CACHE) > len(active_keys):
-            for stale_key in [k for k in _GPU_MESH_CACHE if k not in active_keys]:
-                _GPU_MESH_CACHE.pop(stale_key, None)
+                    for primitive, batch, color, point_size in batches:
+                        if primitive == 'POINTS':
+                            if point_shader is None:
+                                continue
+                            point_shader.bind()
+                            point_shader.uniform_float('color', color)
+                            gpu.state.point_size_set(point_size)
+                            batch.draw(point_shader)
+                        else:
+                            shader.bind()
+                            shader.uniform_float('color', color)
+                            batch.draw(shader)
+
+            if len(_GPU_MESH_CACHE) > len(active_keys):
+                for stale_key in [k for k in _GPU_MESH_CACHE if k not in active_keys]:
+                    _GPU_MESH_CACHE.pop(stale_key, None)
+
+        if settings.box_json:
+            try:
+                x1, y1, x2, y2 = json.loads(settings.box_json)
+            except (TypeError, ValueError):
+                x1 = y1 = x2 = y2 = 0.0
+            rect = ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
+            outline = [point for index, start in enumerate(rect)
+                       for point in (start, rect[(index + 1) % 4])]
+            fill = (rect[0], rect[1], rect[2], rect[0], rect[2], rect[3])
+            _draw_batch(shader, 'TRIS', fill, (0.18, 0.48, 0.9, 0.12))
+            _draw_batch(shader, 'LINES', outline, (0.28, 0.62, 1.0, 0.95))
     except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
         return
     finally:
         try:
             gpu.state.line_width_set(1.0)
             gpu.state.point_size_set(1.0)
-            gpu.state.blend_set('NONE')
-        except (AttributeError, RuntimeError):
-            pass
-
-
-def _draw_uv_overlay():
-    context = bpy.context
-    area = getattr(context, "area", None)
-    region = getattr(context, "region", None)
-    settings = _settings(getattr(context, "scene", None))
-    active_space = getattr(getattr(area, "spaces", None), "active", None) if area is not None else None
-    if (settings is None or not settings.enabled or not settings.box_json
-            or context.mode != 'OBJECT'
-            or area is None or area.type != 'IMAGE_EDITOR'
-            or active_space is None or active_space.mode != 'UV'
-            or region is None or region.type != 'WINDOW'):
-        return
-
-    try:
-        x1, y1, x2, y2 = json.loads(settings.box_json)
-    except (TypeError, ValueError):
-        return
-
-    try:
-        shader, _ = _get_shaders(need_point=False)
-        gpu.state.blend_set('ALPHA')
-        rect = ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
-        outline = [point for index, start in enumerate(rect)
-                   for point in (start, rect[(index + 1) % 4])]
-        fill = (rect[0], rect[1], rect[2], rect[0], rect[2], rect[3])
-        _draw_batch(shader, 'TRIS', fill, (0.18, 0.48, 0.9, 0.12))
-        _draw_batch(shader, 'LINES', outline, (0.28, 0.62, 1.0, 0.95))
-    except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
-        return
-    finally:
-        try:
-            gpu.state.line_width_set(1.0)
-            gpu.state.point_size_set(1.0)
-            gpu.state.blend_set('NONE')
+            gpu.state.depth_test_set(previous_depth)
+            gpu.state.blend_set(previous_blend)
         except (AttributeError, RuntimeError):
             pass
 
@@ -1080,13 +1076,7 @@ _CACHE_HANDLERS = (
 
 
 def _remove_owned_draw_handler():
-    global _DRAW_HANDLE, _VIEW_DRAW_HANDLE
-    if _VIEW_DRAW_HANDLE is not None:
-        try:
-            bpy.types.SpaceImageEditor.draw_handler_remove(_VIEW_DRAW_HANDLE, 'WINDOW')
-        except (ReferenceError, RuntimeError, ValueError):
-            pass
-        _VIEW_DRAW_HANDLE = None
+    global _DRAW_HANDLE
     if _DRAW_HANDLE is not None:
         try:
             bpy.types.SpaceImageEditor.draw_handler_remove(_DRAW_HANDLE, 'WINDOW')
@@ -1096,7 +1086,7 @@ def _remove_owned_draw_handler():
 
 
 def register():
-    global _DRAW_HANDLE, _VIEW_DRAW_HANDLE
+    global _DRAW_HANDLE
     for cls in classes:
         bpy.utils.register_class(cls)
     if not hasattr(bpy.types.Scene, "um_object_mode_uv"):
@@ -1108,9 +1098,6 @@ def register():
         if handler not in handler_list:
             handler_list.append(handler)
     if not bpy.app.background:
-        _VIEW_DRAW_HANDLE = bpy.types.SpaceImageEditor.draw_handler_add(
-            _draw_uv_view_overlay, (), 'WINDOW', 'POST_VIEW',
-        )
         _DRAW_HANDLE = bpy.types.SpaceImageEditor.draw_handler_add(
             _draw_uv_overlay, (), 'WINDOW', 'POST_PIXEL',
         )

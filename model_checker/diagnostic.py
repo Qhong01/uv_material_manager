@@ -1118,6 +1118,7 @@ def _edit_transform_active(window):
         return False
     return any(
         getattr(operator, "bl_idname", "").startswith("TRANSFORM_OT_")
+        or getattr(operator, "bl_idname", "") == "UVMM_OT_object_uv_transform"
         for operator in window.modal_operators
     )
 
