@@ -15,6 +15,19 @@ _FEEDBACK_DRAW_HANDLE = None
 _FEEDBACK_SHADER = None
 _DRAW_CACHE = {}
 _FEEDBACK_DURATION = 4.5
+_SUSPENDED = False
+
+
+def set_suspended(suspended):
+    global _SUSPENDED
+    _SUSPENDED = bool(suspended)
+    if _SUSPENDED:
+        _DRAW_CACHE.clear()
+
+
+def _fallback_checker_texture():
+    data = gpu.types.Buffer('FLOAT', 4, (0.38, 0.38, 0.38, 1.0))
+    return gpu.types.GPUTexture((1, 1), format='RGBA8', data=data)
 
 
 def _surface_shader():
@@ -117,8 +130,14 @@ class _SurfaceChunks:
             vertices = gpu.types.GPUVertBuf(self.format, len(loop_ids))
             for name, left, right in (('position', 0, 3), ('normal', 3, 6),
                                       ('metrics', 6, 8), ('uv', 8, 10)):
-                vertices.attr_fill(id=name, data=data[:, left:right])
-            vertices.attr_fill(id='checkerMask', data=data[:, 10])
+                vertices.attr_fill(
+                    id=name,
+                    data=np.ascontiguousarray(data[:, left:right], dtype=np.float32),
+                )
+            vertices.attr_fill(
+                id='checkerMask',
+                data=np.ascontiguousarray(data[:, 10], dtype=np.float32),
+            )
             batch = gpu.types.GPUBatch(type='TRIS', buf=vertices, elem=indices)
             self.chunks.append((topology.copy(), loop_ids, indices, data, batch))
             self.last_rebuilt += 1
@@ -128,67 +147,134 @@ class _SurfaceChunks:
             chunk[4].draw(shader)
 
 
+def _edit_mode_surface_arrays(obj, slots=()):
+    """Extract surface triangles directly from the resident Edit BMesh without calling to_mesh()."""
+    from . import native_preview
+
+    mesh = obj.data
+    if not mesh.is_editmode:
+        return None, None
+    bm = bmesh.from_edit_mesh(mesh)
+    if not getattr(bm, 'is_valid', True) or not bm.faces:
+        return None, None
+    bm.verts.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    loop_tris = bm.calc_loop_triangles()
+    if not loop_tris:
+        return None, None
+
+    stretch_layer = bm.verts.layers.float.get(native_preview.STRETCH)
+    flipped_layer = bm.loops.layers.float.get(native_preview.FLIPPED)
+    active_uv = mesh.uv_layers.active
+    uv_layer = bm.loops.layers.uv.get(active_uv.name) if (slots and active_uv is not None) else None
+    all_slots = bool(slots) and slots == tuple(range(max(1, len(obj.material_slots))))
+    slot_set = set(slots) if (slots and not all_slots) else None
+
+    visible_tris = [tri for tri in loop_tris if not tri[0].face.hide]
+    if not visible_tris:
+        return None, None
+
+    vert_count = len(visible_tris) * 3
+    packed = np.zeros((vert_count, 11), dtype=np.float32)
+    idx = 0
+    for tri in visible_tris:
+        face = tri[0].face
+        face_normal = face.normal
+        smooth = face.smooth
+        mask = 1.0 if (all_slots or (slot_set is not None and face.material_index in slot_set)) else 0.0
+        for loop in tri:
+            vert = loop.vert
+            co = vert.co
+            normal = vert.normal if smooth else face_normal
+            packed[idx, 0] = co.x
+            packed[idx, 1] = co.y
+            packed[idx, 2] = co.z
+            packed[idx, 3] = normal.x
+            packed[idx, 4] = normal.y
+            packed[idx, 5] = normal.z
+            if stretch_layer is not None:
+                packed[idx, 6] = vert[stretch_layer]
+            if flipped_layer is not None:
+                packed[idx, 7] = loop[flipped_layer]
+            if uv_layer is not None:
+                uv_co = loop[uv_layer].uv
+                packed[idx, 8] = uv_co.x
+                packed[idx, 9] = uv_co.y
+            packed[idx, 10] = mask
+            idx += 1
+
+    triangles = np.arange(vert_count, dtype=np.int32).reshape((-1, 3))
+    return triangles, packed
+
+
 def _surface_batch(obj, depsgraph, cached_indices, slots=()):
     from . import native_preview
 
-    evaluated = obj.evaluated_get(depsgraph)
-    mesh = evaluated.data
-    temporary = mesh.is_editmode
-    if temporary:
-        mesh = evaluated.to_mesh()
-        if mesh is None:
+    if obj.mode == 'EDIT' or obj.data.is_editmode:
+        triangles, packed = _edit_mode_surface_arrays(obj, slots)
+        if triangles is None or packed is None:
             return None, None
-    try:
-        count = len(mesh.loops)
-        if not count:
-            return None, None
-        bulk = native_preview._bulk
-        corner_attribute = mesh.attributes.get('.corner_vert')
-        corners = (bulk(corner_attribute.data, 'value', count, np.int32)
-                   if corner_attribute is not None else bulk(mesh.loops, 'vertex_index', count, np.int32))
-        triangles = bulk(mesh.loop_triangles, 'loops', (len(mesh.loop_triangles), 3), np.int32)
-        if obj.mode == 'EDIT':
-            hide_attribute = mesh.attributes.get('.hide_poly')
-            hidden = (bulk(hide_attribute.data, 'value', len(mesh.polygons), np.bool_)
-                      if hide_attribute is not None else None)
-            if hidden is not None and np.any(hidden):
-                faces = bulk(mesh.loop_triangles, 'polygon_index', len(triangles), np.int32)
-                triangles = triangles[~hidden[faces]]
-        if not len(triangles):
-            return None, None
-        coordinates = bulk(mesh.vertices, 'co', (len(mesh.vertices), 3), np.float32)
-        metrics = np.zeros((count, 2), dtype=np.float32)
-        uv = np.zeros((count, 2), dtype=np.float32)
-        checker_mask = np.zeros(count, dtype=np.float32)
-        if slots:
-            active_uv = mesh.uv_layers.get(obj.data.uv_layers.active.name)
-            if active_uv is not None:
-                uv = bulk(active_uv.uv, 'vector', (count, 2), np.float32)
-            if slots == tuple(range(max(1, len(obj.material_slots)))):
-                checker_mask.fill(1.0)
-            else:
-                material_attribute = mesh.attributes.get('material_index')
-                face_slots = (bulk(material_attribute.data, 'value', len(mesh.polygons), np.int32)
-                              if material_attribute is not None else np.zeros(len(mesh.polygons), dtype=np.int32))
-                checker_faces = np.isin(face_slots, slots).astype(np.float32)
-                checker_mask = np.repeat(checker_faces, bulk(mesh.polygons, 'loop_total', len(mesh.polygons), np.int32))
-        for column, name in enumerate((native_preview.STRETCH, native_preview.FLIPPED)):
-            attr = mesh.attributes.get(name)
-            if attr is None:
-                continue
-            values = bulk(attr.data, 'value', len(attr.data), np.float32)
-            if attr.domain == 'POINT' and len(values) == len(coordinates):
-                metrics[:, column] = values[corners]
-            elif attr.domain == 'CORNER' and len(values) == count:
-                metrics[:, column] = values
-        normals = bulk(mesh.corner_normals, 'vector', (count, 3), np.float32)
-        packed = np.concatenate((coordinates[corners], normals, metrics, uv, checker_mask[:, None]), axis=1)
         batch = cached_indices if isinstance(cached_indices, _SurfaceChunks) else _SurfaceChunks()
         batch.update(triangles, packed)
         return batch, batch
-    finally:
-        if temporary:
-            evaluated.to_mesh_clear()
+
+    evaluated = obj.evaluated_get(depsgraph)
+    mesh = evaluated.data
+    if mesh is None or mesh.is_editmode:
+        return None, None
+    count = len(mesh.loops)
+    if not count or not len(mesh.polygons):
+        return None, None
+    if not len(mesh.loop_triangles):
+        mesh.calc_loop_triangles()
+    if not len(mesh.loop_triangles):
+        return None, None
+    bulk = native_preview._bulk
+    corner_attribute = mesh.attributes.get('.corner_vert')
+    corners = (bulk(corner_attribute.data, 'value', count, np.int32)
+               if corner_attribute is not None else bulk(mesh.loops, 'vertex_index', count, np.int32))
+    triangles = bulk(mesh.loop_triangles, 'loops', (len(mesh.loop_triangles), 3), np.int32)
+    if not len(triangles):
+        return None, None
+    coordinates = bulk(mesh.vertices, 'co', (len(mesh.vertices), 3), np.float32)
+    metrics = np.zeros((count, 2), dtype=np.float32)
+    uv = np.zeros((count, 2), dtype=np.float32)
+    checker_mask = np.zeros(count, dtype=np.float32)
+    if slots:
+        active_uv_src = obj.data.uv_layers.active
+        active_uv = mesh.uv_layers.get(active_uv_src.name) if active_uv_src is not None else None
+        if active_uv is not None and len(active_uv.uv) == count:
+            uv = bulk(active_uv.uv, 'vector', (count, 2), np.float32)
+        if slots == tuple(range(max(1, len(obj.material_slots)))):
+            checker_mask.fill(1.0)
+        else:
+            material_attribute = mesh.attributes.get('material_index')
+            face_slots = (bulk(material_attribute.data, 'value', len(mesh.polygons), np.int32)
+                          if material_attribute is not None else np.zeros(len(mesh.polygons), dtype=np.int32))
+            checker_faces = np.isin(face_slots, slots).astype(np.float32)
+            totals = bulk(mesh.polygons, 'loop_total', len(mesh.polygons), np.int32)
+            if int(totals.sum()) == count:
+                checker_mask = np.repeat(checker_faces, totals)
+    for column, name in enumerate((native_preview.STRETCH, native_preview.FLIPPED)):
+        attr = mesh.attributes.get(name)
+        if attr is None:
+            continue
+        values = bulk(attr.data, 'value', len(attr.data), np.float32)
+        if attr.domain == 'POINT' and len(values) == len(coordinates):
+            metrics[:, column] = values[corners]
+        elif attr.domain == 'CORNER' and len(values) == count:
+            metrics[:, column] = values
+    if len(mesh.corner_normals) == count:
+        normals = bulk(mesh.corner_normals, 'vector', (count, 3), np.float32)
+    else:
+        normals = np.tile(np.array((0.0, 0.0, 1.0), dtype=np.float32), (count, 1))
+    packed = np.ascontiguousarray(
+        np.concatenate((coordinates[corners], normals, metrics, uv, checker_mask[:, None]), axis=1),
+        dtype=np.float32,
+    )
+    batch = cached_indices if isinstance(cached_indices, _SurfaceChunks) else _SurfaceChunks()
+    batch.update(triangles, packed)
+    return batch, batch
 
 
 def _surface_draw_flags(state, shading_type):
@@ -226,7 +312,11 @@ def _draw_surface_checks(context, scene, state):
         return
     cached = _DRAW_CACHE.get(cache_key)
     if cached is None:
-        cached = {'shader': _surface_shader(), 'batches': {}}
+        cached = {
+            'shader': _surface_shader(),
+            'fallback_tex': _fallback_checker_texture(),
+            'batches': {},
+        }
         _DRAW_CACHE[cache_key] = cached
     shader = cached['shader']
     batches = cached['batches']
@@ -234,25 +324,38 @@ def _draw_surface_checks(context, scene, state):
     backs = tuple(prefs.uv_material_back_color) if material else (*prefs.uv_orientation_back_color, prefs.uv_orientation_opacity)
     heat_base = tuple(prefs.uv_material_base_color) if material else (*prefs.uv_stretch_base_color, 0.0)
     heat_max = tuple(prefs.uv_material_max_color) if material else (*prefs.uv_stretch_max_color, prefs.uv_stretch_opacity)
-    style = np.array((
+    style = np.ascontiguousarray(np.array((
         fronts, backs, heat_base, heat_max,
         (prefs.uv_stretch_threshold, prefs.uv_stretch_strength,
          float(show_metrics and state.uv_show_stretch), float(show_metrics and state.uv_show_orientation)),
         (*prefs.uv_checker_color_a, 1.0), (*prefs.uv_checker_color_b, 1.0),
         (prefs.uv_checker_density, prefs.uv_checker_opacity,
          float(prefs.uv_checker_pattern == 'CLASSIC'), 0.0),
-    ), dtype=np.float32)
+    ), dtype=np.float32).ravel(), dtype=np.float32)
+    checker_tex = cached['fallback_tex']
+    if show_checker:
+        image = next((img for img in bpy.data.images if img.get(checker_texture._IMAGE_TAG)), None)
+        if image is None or not all(image.size):
+            if not show_metrics:
+                return
+            show_checker = False
+        else:
+            try:
+                checker_tex = gpu.texture.from_image(image)
+            except (RuntimeError, ValueError):
+                if not show_metrics:
+                    return
+                show_checker = False
+                checker_tex = cached['fallback_tex']
     depsgraph = context.evaluated_depsgraph_get()
     shader.bind()
-    style_buffer = gpu.types.GPUUniformBuf(style)
+    style_buffer = gpu.types.GPUUniformBuf(gpu.types.Buffer('FLOAT', len(style), style))
     shader.uniform_block('style', style_buffer)
     shader.uniform_float('showChecker', float(show_checker))
     shader.uniform_float('limitFaces', float(shading_type == 'MATERIAL'))
-    if show_checker:
-        image = next((image for image in bpy.data.images if image.get(checker_texture._IMAGE_TAG)), None)
-        if image is None:
-            return
-        shader.uniform_sampler('checkerImage', gpu.texture.from_image(image))
+    # Always bind sampler slot 0 (even when show_checker is False) to prevent
+    # unbound descriptor crashes on Vulkan and strict OpenGL drivers.
+    shader.uniform_sampler('checkerImage', checker_tex)
     gpu.state.depth_test_set('LESS_EQUAL')
     gpu.state.depth_mask_set(False)
     gpu.state.blend_set('ALPHA')
@@ -357,6 +460,8 @@ def _collect_boundary_edges(obj, lines):
 
 
 def _draw_overlay():
+    if _SUSPENDED:
+        return
     context = bpy.context
     scene = getattr(context, "scene", None)
     # The handler is registered on SpaceView3D/WINDOW; draw callbacks may expose
@@ -367,8 +472,14 @@ def _draw_overlay():
             or context.region_data is None):
         return
     state = scene.model_checker_state
+    if state.refresh_in_progress:
+        return
     scene_key = scene.as_pointer()
-    _draw_surface_checks(context, scene, state)
+    try:
+        _draw_surface_checks(context, scene, state)
+    except (ReferenceError, RuntimeError, ValueError):
+        _DRAW_CACHE.pop((scene_key, 'surface'), None)
+        return
     if not state.overlay_active or not state.uv_show_boundaries:
         _DRAW_CACHE.pop(scene_key, None)
         return
@@ -539,6 +650,8 @@ def _build_overlay_batches(objects, state, signature):
 
 @persistent
 def _invalidate_overlay_cache(scene, depsgraph):
+    if _SUSPENDED:
+        return
     if scene is None or not hasattr(scene, "model_checker_state"):
         return
     state = scene.model_checker_state
@@ -663,7 +776,8 @@ def register_draw_handler():
 
 
 def unregister_draw_handler():
-    global _DRAW_HANDLE, _FEEDBACK_DRAW_HANDLE, _FEEDBACK_SHADER
+    global _DRAW_HANDLE, _FEEDBACK_DRAW_HANDLE, _FEEDBACK_SHADER, _SUSPENDED
+    _SUSPENDED = False
     if _invalidate_overlay_cache in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(_invalidate_overlay_cache)
     if _clear_overlay_cache in bpy.app.handlers.load_pre:

@@ -6,12 +6,20 @@ import math
 import bpy
 import gpu
 import numpy as np
+from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, EnumProperty, StringProperty
 from bpy.types import Operator, PropertyGroup
 from gpu_extras.batch import batch_for_shader
 
 
 _DRAW_HANDLE = None
+_VIEW_DRAW_HANDLE = None
+_SHADER_UNIFORM = None
+_SHADER_POINT = None
+_GPU_MESH_CACHE = {}
+_UV_CACHE_GEN = 0
+_SELECTION_CACHE_RAW = None
+_SELECTION_CACHE_PARSED = {}
 _UV_SELECT_MODES = (
     ('VERTEX', "点", "选择 UV 点", 'UV_VERTEXSEL', 0),
     ('EDGE', "边", "选择 UV 边", 'UV_EDGESEL', 1),
@@ -50,17 +58,49 @@ def _selection_key(obj, layer):
 
 
 def _read_selection(settings):
+    global _SELECTION_CACHE_RAW, _SELECTION_CACHE_PARSED
+    raw = settings.selection_json
+    if raw == _SELECTION_CACHE_RAW:
+        return dict(_SELECTION_CACHE_PARSED)
     try:
-        value = json.loads(settings.selection_json)
+        value = json.loads(raw)
     except (TypeError, ValueError):
-        return {}
-    return value if isinstance(value, dict) else {}
+        value = {}
+    parsed = value if isinstance(value, dict) else {}
+    _SELECTION_CACHE_RAW = raw
+    _SELECTION_CACHE_PARSED = parsed
+    return dict(parsed)
+
+
+def _invalidate_gpu_cache(mesh=None):
+    global _UV_CACHE_GEN
+    _UV_CACHE_GEN += 1
+    if mesh is None:
+        _GPU_MESH_CACHE.clear()
+        return
+    try:
+        ptr = mesh.as_pointer()
+    except (ReferenceError, AttributeError):
+        _GPU_MESH_CACHE.clear()
+        return
+    for key in [k for k in _GPU_MESH_CACHE if k[0] == ptr]:
+        _GPU_MESH_CACHE.pop(key, None)
+
+
+def _clear_runtime_caches():
+    global _SHADER_UNIFORM, _SHADER_POINT, _SELECTION_CACHE_RAW, _SELECTION_CACHE_PARSED
+    _GPU_MESH_CACHE.clear()
+    _SHADER_UNIFORM = None
+    _SHADER_POINT = None
+    _SELECTION_CACHE_RAW = None
+    _SELECTION_CACHE_PARSED = {}
 
 
 def _write_selection(settings, selections):
     settings.selection_json = json.dumps(
         selections, ensure_ascii=False, separators=(",", ":"),
     )
+    _invalidate_gpu_cache()
 
 
 def _tag_image_areas():
@@ -290,10 +330,27 @@ def _box_select(context, start, end, extend=False, subtract=False):
     _tag_image_areas()
 
 
+def _ensure_contiguous_f32(positions):
+    if isinstance(positions, np.ndarray):
+        if positions.dtype != np.float32 or not positions.flags['C_CONTIGUOUS']:
+            return np.ascontiguousarray(positions, dtype=np.float32)
+        return positions
+    return positions
+
+
+def _get_shaders(need_point=False):
+    global _SHADER_UNIFORM, _SHADER_POINT
+    if _SHADER_UNIFORM is None:
+        _SHADER_UNIFORM = gpu.shader.from_builtin('UNIFORM_COLOR')
+    if need_point and _SHADER_POINT is None:
+        _SHADER_POINT = gpu.shader.from_builtin('POINT_UNIFORM_COLOR')
+    return _SHADER_UNIFORM, (_SHADER_POINT if need_point else None)
+
+
 def _draw_batch(shader, primitive, positions, color):
     if not len(positions):
         return
-    batch = batch_for_shader(shader, primitive, {"pos": positions})
+    batch = batch_for_shader(shader, primitive, {"pos": _ensure_contiguous_f32(positions)})
     shader.bind()
     shader.uniform_float("color", color)
     batch.draw(shader)
@@ -302,7 +359,7 @@ def _draw_batch(shader, primitive, positions, color):
 def _draw_uv_points(shader, positions, color, size):
     if not len(positions):
         return
-    batch = batch_for_shader(shader, 'POINTS', {'pos': positions})
+    batch = batch_for_shader(shader, 'POINTS', {'pos': _ensure_contiguous_f32(positions)})
     shader.bind()
     shader.uniform_float('color', color)
     gpu.state.point_size_set(size)
@@ -355,25 +412,117 @@ def _overlay_geometry(mesh, points, selection, mode):
         selected_polys = np.logical_and.reduceat(selected, starts)
         selected_edges = np.repeat(selected_polys, totals)
         if selected_polys.any():
+            if not len(mesh.loop_triangles) and len(mesh.polygons):
+                mesh.calc_loop_triangles()
             triangles = mesh.loop_triangles
-            corners = np.empty((len(triangles), 3), dtype=np.int32)
-            polygon_ids = np.empty(len(triangles), dtype=np.int32)
-            triangles.foreach_get("loops", corners.ravel())
-            triangles.foreach_get("polygon_index", polygon_ids)
-            faces = points[corners[selected_polys[polygon_ids]]].reshape(-1, 2)
+            if len(triangles):
+                corners = np.empty((len(triangles), 3), dtype=np.int32)
+                polygon_ids = np.empty(len(triangles), dtype=np.int32)
+                triangles.foreach_get("loops", corners.ravel())
+                triangles.foreach_get("polygon_index", polygon_ids)
+                faces = np.ascontiguousarray(
+                    points[corners[selected_polys[polygon_ids]]].reshape(-1, 2),
+                    dtype=np.float32,
+                )
 
     segments = np.stack((points, points[successors]), axis=1)
     batches = [
-        ('TRIS', faces, (1.0, 0.32, 0.04, 0.22), None),
-        ('LINES', segments[~selected_edges].reshape(-1, 2), (0.035, 0.035, 0.035, 0.95), None),
-        ('LINES', segments[selected_edges].reshape(-1, 2), (1.0, 0.32, 0.04, 1.0), None),
+        ('TRIS', _ensure_contiguous_f32(faces), (1.0, 0.32, 0.04, 0.22), None),
+        ('LINES', np.ascontiguousarray(segments[~selected_edges].reshape(-1, 2), dtype=np.float32), (0.035, 0.035, 0.035, 0.95), None),
+        ('LINES', np.ascontiguousarray(segments[selected_edges].reshape(-1, 2), dtype=np.float32), (1.0, 0.32, 0.04, 1.0), None),
     ]
     if mode == 'VERTEX':
         batches.extend((
-            ('POINTS', points[~selected], (0.02, 0.02, 0.02, 1.0), 3.0),
-            ('POINTS', points[selected], (1.0, 0.34, 0.02, 1.0), 6.0),
+            ('POINTS', np.ascontiguousarray(points[~selected], dtype=np.float32), (0.02, 0.02, 0.02, 1.0), 3.0),
+            ('POINTS', np.ascontiguousarray(points[selected], dtype=np.float32), (1.0, 0.34, 0.02, 1.0), 6.0),
         ))
     return batches
+
+
+def _build_cached_mesh_batches(obj, mesh, layer, selection_indices, mode, shader, point_shader):
+    points = _uv_array(layer)
+    if not len(points):
+        return ()
+    built = []
+    for primitive, positions, color, point_size in _overlay_geometry(
+        mesh, points, selection_indices, mode,
+    ):
+        if not len(positions):
+            continue
+        target_shader = point_shader if primitive == 'POINTS' else shader
+        if target_shader is None:
+            continue
+        batch = batch_for_shader(target_shader, primitive, {'pos': _ensure_contiguous_f32(positions)})
+        built.append((primitive, batch, color, point_size))
+    return tuple(built)
+
+
+def _draw_uv_view_overlay():
+    context = bpy.context
+    area = getattr(context, "area", None)
+    region = getattr(context, "region", None)
+    settings = _settings(getattr(context, "scene", None))
+    active_space = getattr(getattr(area, "spaces", None), "active", None) if area is not None else None
+    if (settings is None or not settings.enabled or context.mode != 'OBJECT'
+            or area is None or area.type != 'IMAGE_EDITOR'
+            or active_space is None or active_space.mode != 'UV'
+            or region is None or region.type != 'WINDOW'):
+        return
+
+    selection = _read_selection(settings)
+    select_mode = settings.select_mode
+    selection_raw = settings.selection_json
+    try:
+        shader, point_shader = _get_shaders(need_point=(select_mode == 'VERTEX'))
+        gpu.state.blend_set('ALPHA')
+        active_keys = set()
+        for obj, mesh, layer in _selected_uv_meshes(context):
+            cache_key = (mesh.as_pointer(), layer.name)
+            active_keys.add(cache_key)
+            sig = (
+                len(mesh.loops),
+                len(mesh.polygons),
+                select_mode,
+                selection_raw,
+                _UV_CACHE_GEN,
+            )
+            cached = _GPU_MESH_CACHE.get(cache_key)
+            if cached is None or cached.get("sig") != sig:
+                batches = _build_cached_mesh_batches(
+                    obj, mesh, layer,
+                    selection.get(_selection_key(obj, layer), ()),
+                    select_mode, shader, point_shader,
+                )
+                cached = {"sig": sig, "batches": batches}
+                _GPU_MESH_CACHE[cache_key] = cached
+            else:
+                batches = cached["batches"]
+
+            for primitive, batch, color, point_size in batches:
+                if primitive == 'POINTS':
+                    if point_shader is None:
+                        continue
+                    point_shader.bind()
+                    point_shader.uniform_float('color', color)
+                    gpu.state.point_size_set(point_size)
+                    batch.draw(point_shader)
+                else:
+                    shader.bind()
+                    shader.uniform_float('color', color)
+                    batch.draw(shader)
+
+        if len(_GPU_MESH_CACHE) > len(active_keys):
+            for stale_key in [k for k in _GPU_MESH_CACHE if k not in active_keys]:
+                _GPU_MESH_CACHE.pop(stale_key, None)
+    except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
+        return
+    finally:
+        try:
+            gpu.state.line_width_set(1.0)
+            gpu.state.point_size_set(1.0)
+            gpu.state.blend_set('NONE')
+        except (AttributeError, RuntimeError):
+            pass
 
 
 def _draw_uv_overlay():
@@ -381,40 +530,28 @@ def _draw_uv_overlay():
     area = getattr(context, "area", None)
     region = getattr(context, "region", None)
     settings = _settings(getattr(context, "scene", None))
-    if (settings is None or not settings.enabled or context.mode != 'OBJECT'
+    active_space = getattr(getattr(area, "spaces", None), "active", None) if area is not None else None
+    if (settings is None or not settings.enabled or not settings.box_json
+            or context.mode != 'OBJECT'
             or area is None or area.type != 'IMAGE_EDITOR'
-            or area.spaces.active.mode != 'UV' or region is None
-            or region.type != 'WINDOW'):
+            or active_space is None or active_space.mode != 'UV'
+            or region is None or region.type != 'WINDOW'):
         return
 
-    selection = _read_selection(settings)
     try:
-        gpu.state.blend_set('ALPHA')
-        shader = gpu.shader.from_builtin('UNIFORM_COLOR')
-        point_shader = gpu.shader.from_builtin('POINT_UNIFORM_COLOR') if settings.select_mode == 'VERTEX' else None
-        for obj, mesh, layer in _selected_uv_meshes(context):
-            points = _uv_pixels(layer, region)
-            if points is None:
-                continue
-            for primitive, positions, color, point_size in _overlay_geometry(
-                mesh, points, selection.get(_selection_key(obj, layer), ()), settings.select_mode,
-            ):
-                if primitive == 'POINTS':
-                    _draw_uv_points(point_shader, positions, color, point_size)
-                else:
-                    _draw_batch(shader, primitive, positions, color)
+        x1, y1, x2, y2 = json.loads(settings.box_json)
+    except (TypeError, ValueError):
+        return
 
-        if settings.box_json:
-            try:
-                x1, y1, x2, y2 = json.loads(settings.box_json)
-            except (TypeError, ValueError):
-                x1 = y1 = x2 = y2 = 0.0
-            rect = ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
-            outline = [point for index, start in enumerate(rect)
-                       for point in (start, rect[(index + 1) % 4])]
-            fill = (rect[0], rect[1], rect[2], rect[0], rect[2], rect[3])
-            _draw_batch(shader, 'TRIS', fill, (0.18, 0.48, 0.9, 0.12))
-            _draw_batch(shader, 'LINES', outline, (0.28, 0.62, 1.0, 0.95))
+    try:
+        shader, _ = _get_shaders(need_point=False)
+        gpu.state.blend_set('ALPHA')
+        rect = ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
+        outline = [point for index, start in enumerate(rect)
+                   for point in (start, rect[(index + 1) % 4])]
+        fill = (rect[0], rect[1], rect[2], rect[0], rect[2], rect[3])
+        _draw_batch(shader, 'TRIS', fill, (0.18, 0.48, 0.9, 0.12))
+        _draw_batch(shader, 'LINES', outline, (0.28, 0.62, 1.0, 0.95))
     except (AttributeError, ReferenceError, RuntimeError, TypeError, ValueError):
         return
     finally:
@@ -576,6 +713,7 @@ def _write_uv_coordinates(mesh, layer, indices, coordinates):
         for index, uv in zip(indices, coordinates):
             layer.uv[int(index)].vector = uv
     mesh.update_tag()
+    _invalidate_gpu_cache(mesh)
 
 
 class UVMM_OT_ObjectUVTransform(Operator):
@@ -905,8 +1043,50 @@ def _register_keymaps():
     _register_keymap("Image", 'IMAGE_EDITOR')
 
 
+@persistent
+def _on_depsgraph_update(scene, depsgraph):
+    if not _GPU_MESH_CACHE:
+        return
+    settings = _settings(scene)
+    if settings is None or not settings.enabled:
+        _GPU_MESH_CACHE.clear()
+        return
+    cached_ptrs = {key[0] for key in _GPU_MESH_CACHE}
+    for update in depsgraph.updates:
+        if not update.is_updated_geometry:
+            continue
+        try:
+            orig = update.id.original or update.id
+        except (ReferenceError, AttributeError):
+            continue
+        mesh = orig if isinstance(orig, bpy.types.Mesh) else (
+            orig.data if isinstance(orig, bpy.types.Object) and orig.type == 'MESH' else None
+        )
+        if mesh is not None and mesh.as_pointer() in cached_ptrs:
+            _invalidate_gpu_cache(mesh)
+
+
+@persistent
+def _on_cache_reset(*_args):
+    _invalidate_gpu_cache()
+
+
+_CACHE_HANDLERS = (
+    (bpy.app.handlers.depsgraph_update_post, _on_depsgraph_update),
+    (bpy.app.handlers.undo_post, _on_cache_reset),
+    (bpy.app.handlers.redo_post, _on_cache_reset),
+    (bpy.app.handlers.load_post, _on_cache_reset),
+)
+
+
 def _remove_owned_draw_handler():
-    global _DRAW_HANDLE
+    global _DRAW_HANDLE, _VIEW_DRAW_HANDLE
+    if _VIEW_DRAW_HANDLE is not None:
+        try:
+            bpy.types.SpaceImageEditor.draw_handler_remove(_VIEW_DRAW_HANDLE, 'WINDOW')
+        except (ReferenceError, RuntimeError, ValueError):
+            pass
+        _VIEW_DRAW_HANDLE = None
     if _DRAW_HANDLE is not None:
         try:
             bpy.types.SpaceImageEditor.draw_handler_remove(_DRAW_HANDLE, 'WINDOW')
@@ -916,7 +1096,7 @@ def _remove_owned_draw_handler():
 
 
 def register():
-    global _DRAW_HANDLE
+    global _DRAW_HANDLE, _VIEW_DRAW_HANDLE
     for cls in classes:
         bpy.utils.register_class(cls)
     if not hasattr(bpy.types.Scene, "um_object_mode_uv"):
@@ -924,15 +1104,25 @@ def register():
     _remove_keymaps()
     _register_keymaps()
     _remove_owned_draw_handler()
+    for handler_list, handler in _CACHE_HANDLERS:
+        if handler not in handler_list:
+            handler_list.append(handler)
     if not bpy.app.background:
+        _VIEW_DRAW_HANDLE = bpy.types.SpaceImageEditor.draw_handler_add(
+            _draw_uv_view_overlay, (), 'WINDOW', 'POST_VIEW',
+        )
         _DRAW_HANDLE = bpy.types.SpaceImageEditor.draw_handler_add(
             _draw_uv_overlay, (), 'WINDOW', 'POST_PIXEL',
         )
 
 
 def unregister():
+    for handler_list, handler in _CACHE_HANDLERS:
+        if handler in handler_list:
+            handler_list.remove(handler)
     _remove_keymaps()
     _remove_owned_draw_handler()
+    _clear_runtime_caches()
     if hasattr(bpy.types.Scene, "um_object_mode_uv"):
         del bpy.types.Scene.um_object_mode_uv
     for cls in reversed(classes):

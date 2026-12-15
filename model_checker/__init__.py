@@ -281,6 +281,8 @@ def _update_boundary_width(self, context):
 
 @persistent
 def _restore_overlay_settings(_dummy):
+    overlay.set_suspended(False)
+    native_preview.clear_runtime_caches()
     checker_texture.clear()
     native_preview.remove_all()
     diagnostic.remove_checker_previews()
@@ -296,6 +298,8 @@ def _restore_overlay_settings(_dummy):
 @persistent
 def _disable_checker_before_lifecycle_change(_dummy):
     """Turn off the temporary checker before save, render, or file replacement."""
+    overlay.set_suspended(True)
+    diagnostic.stop_refresh_timer()
     addon = bpy.context.preferences.addons.get(ADDON_ID)
     checker_texture.clear()
     native_preview.suspend_for_save()
@@ -311,6 +315,7 @@ def _disable_checker_before_lifecycle_change(_dummy):
 
 @persistent
 def _resume_native_preview(_dummy):
+    overlay.set_suspended(False)
     addon = bpy.context.preferences.addons.get(ADDON_ID)
     if addon is None:
         return
@@ -326,40 +331,27 @@ def _resume_native_preview(_dummy):
 
 @persistent
 def _suspend_native_before_undo(_dummy):
-    """Release evaluated preview links before Blender replaces its Main IDs."""
-    if _uv_checks_adjustment_is_running():
-        return
-    checker_texture.clear()
-    states = [scene.model_checker_state for scene in bpy.data.scenes
-              if hasattr(scene, 'model_checker_state')]
-    addon = bpy.context.preferences.addons.get(ADDON_ID)
-    active = addon is not None and any((
-        addon.preferences.uv_show_stretch,addon.preferences.uv_show_orientation,
-        addon.preferences.uv_show_checker))
-    if not active and not any(state.uv_native_scratch for state in states):
-        return
+    """Stop timers and drop GPU/Python caches before Blender replaces Main IDs.
+
+    Never mutate material node trees or call view_layer.update() inside undo_pre,
+    as doing so mid-undo races with Blender's undo memfile teardown and EEVEE/preview jobs.
+    """
+    overlay.set_suspended(True)
     diagnostic.stop_refresh_timer()
     native_preview.cancel_edit_publish()
+    native_preview.clear_runtime_caches()
     for scene in bpy.data.scenes:
         if hasattr(scene, 'model_checker_state'):
             state = scene.model_checker_state
             state.refresh_in_progress = True
             state.uv_native_scratch = ''
             state.uv_native_delta_key = ''
-    native_preview.remove_all()
-    # Flush removal before undo frees the old material/node-tree evaluations.
-    if bpy.context.view_layer is not None:
-        bpy.context.view_layer.update()
 
 
 @persistent
 def _refresh_native_after_undo(_dummy):
-    if _uv_checks_adjustment_is_running():
-        return
-    checker_texture.clear()
-    overlay._clear_overlay_cache(None)
-    native_preview.remove_all()
-    diagnostic.remove_checker_previews()
+    overlay.set_suspended(False)
+    native_preview.clear_runtime_caches()
     addon = bpy.context.preferences.addons.get(ADDON_ID)
     if addon is None:
         return
@@ -369,7 +361,7 @@ def _refresh_native_after_undo(_dummy):
             state.refresh_in_progress = False
             state.uv_display_defer_until = 0.0
             state.uv_native_delta_key = ''
-            _sync_scene_overlay(scene,addon.preferences)
+            _sync_scene_overlay(scene, addon.preferences)
             for item in state.uv_mesh_states:
                 item.native_signature = ''
                 item.native_force_refresh = True

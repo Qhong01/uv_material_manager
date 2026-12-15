@@ -14,6 +14,11 @@ PREFIX = '.UVMM Material Preview'
 STRETCH = PREFIX + ' Stretch'
 FLIPPED = PREFIX + ' Flipped'
 _DELTA_ARRAYS = ('uv', 'position', 'corner_vertex', 'face_size', 'stretch', 'flipped')
+_DELTA_CACHE = {}
+
+
+def clear_runtime_caches():
+    _DELTA_CACHE.clear()
 
 
 def modifier_for(obj):
@@ -38,6 +43,7 @@ def remove_all():
 
 def suspend_for_save():
     cancel_edit_publish()
+    clear_runtime_caches()
     remove_all()
     # Orphan groups still hold user references to materials. Release those
     # references without freeing IDs that Blender's undo history may retain.
@@ -301,21 +307,25 @@ def _recompute_face_metrics(obj, snapshot, prefs, current, stretch, flipped, fac
 def _update_edit_metrics(obj, prefs, state, key, force):
     snapshot = _delta_snapshot(state)
     live = bmesh.from_edit_mesh(obj.data)
+    if not getattr(live, 'is_valid', True):
+        return
     have_layers = (
         (not prefs.uv_show_stretch or live.verts.layers.float.get(STRETCH) is not None)
         and (not prefs.uv_show_orientation or live.loops.layers.float.get(FLIPPED) is not None)
     )
     previous = None
-    if (not force and have_layers and state.uv_native_delta_key == key
-            and all(name in snapshot for name in _DELTA_ARRAYS)):
-        uv, coords, corners, totals, stretch, flipped = (
-            np.array(memoryview(snapshot[name])) for name in _DELTA_ARRAYS
-        )
-        previous = (uv.reshape(-1, 2), coords.reshape(-1, 3), corners, totals)
+    stretch = flipped = None
+    cached_delta = _DELTA_CACHE.get(key)
+    if not force and have_layers and state.uv_native_delta_key == key and cached_delta is not None:
+        old_uv, old_coords, old_corners, old_totals, old_stretch, old_flipped = cached_delta
+        previous = (old_uv, old_coords, old_corners, old_totals)
+        stretch = old_stretch.copy()
+        flipped = old_flipped.copy()
     state.uv_native_delta_key = ''
     _mesh_snapshot(obj.data, snapshot)
     current = _delta_inputs(snapshot)
     if current is None:
+        _DELTA_CACHE.pop(key, None)
         return
     faces = None
     topology_changed = False
@@ -344,15 +354,16 @@ def _update_edit_metrics(obj, prefs, state, key, force):
         _write_metrics(
             obj, prefs, True, snapshot, metrics=values, changed_faces=faces,
             topology_inputs=current if topology_changed and faces is not None else None)
-
-    # The new snapshot is now the base for the next edit. It is unlinked
-    # from the scene and its name, not its ID, lives on the runtime state.
-    if faces is None or len(faces) or topology_changed:
-        for name, values, typecode in zip(_DELTA_ARRAYS, (*current, stretch, flipped), 'ffiifi'):
-            if name in snapshot:
-                del snapshot[name]
-            dtype = np.float32 if typecode == 'f' else np.int32
-            snapshot[name] = array(typecode, values.astype(dtype, copy=False).tobytes())
+        # Keep the delta base in Python memory instead of stuffing megabyte
+        # IDProperty blobs into Blender's undo memfile snapshots.
+        _DELTA_CACHE[key] = (
+            current[0].copy(),
+            current[1].copy(),
+            current[2].copy(),
+            current[3].copy(),
+            stretch.astype(np.float32, copy=True),
+            flipped.astype(bool, copy=True),
+        )
     state.uv_native_delta_key = key
 
 
@@ -369,6 +380,9 @@ def _point_stretch(mesh, stretch, topology_inputs=None):
 
 
 def _publish_edit_metrics():
+    from . import overlay
+    if getattr(overlay, '_SUSPENDED', False):
+        return None
     context = bpy.context
     scene = context.scene
     if scene is None or context.view_layer is None:
@@ -413,12 +427,32 @@ def _write_metrics(obj, prefs, dirty, source_mesh=None, *, metrics=None,
     mesh = obj.data
     if obj.mode == 'EDIT':
         bm = bmesh.from_edit_mesh(mesh)
+        if not getattr(bm, 'is_valid', True):
+            return
+        display_changed = False
+        stretch_layer = None
+        flipped_layer = None
+        # Allocate any missing BMesh CustomData layers BEFORE capturing BMFace /
+        # BMVert wrappers or building lookup tables, because layers.new()
+        # reallocates element CustomData pools.
+        if prefs.uv_show_stretch:
+            stretch_layer = bm.verts.layers.float.get(STRETCH)
+            if stretch_layer is None:
+                stretch_layer = bm.verts.layers.float.new(STRETCH)
+                display_changed = True
+        if prefs.uv_show_orientation:
+            flipped_layer = bm.loops.layers.float.get(FLIPPED)
+            if flipped_layer is None:
+                flipped_layer = bm.loops.layers.float.new(FLIPPED)
+                display_changed = True
         bm.verts.ensure_lookup_table()
         bm.edges.ensure_lookup_table()
         bm.faces.ensure_lookup_table()
         bm.verts.index_update()
         bm.faces.index_update()
         snapshot = source_mesh if source_mesh is not None else _mesh_snapshot(mesh)
+        if len(bm.verts) != len(snapshot.vertices) or len(bm.faces) != len(snapshot.polygons):
+            return
         if metrics is None:
             proxy = SimpleNamespace(data=snapshot, matrix_world=obj.matrix_world)
             stretch, flipped = diagnostic._object_face_stats(
@@ -426,19 +460,14 @@ def _write_metrics(obj, prefs, dirty, source_mesh=None, *, metrics=None,
         else:
             stretch, flipped = metrics
         changed = None if changed_faces is None else [
-            bm.faces[index] for index in changed_faces.tolist()
+            bm.faces[index] for index in changed_faces.tolist() if 0 <= index < len(bm.faces)
         ]
         # The object's cached face statistics predate this edit. Its native
         # attributes are current, but a later object-mode style change must
         # not reuse the stale statistics left on the source mesh.
         if mesh.get(diagnostic._STATS_FLAGS_KEY, 0):
             mesh[diagnostic._STATS_FLAGS_KEY] = 0
-        display_changed = False
-        if prefs.uv_show_stretch:
-            layer = bm.verts.layers.float.get(STRETCH)
-            if layer is None:
-                layer = bm.verts.layers.float.new(STRETCH)
-                display_changed = True
+        if prefs.uv_show_stretch and stretch_layer is not None:
             if topology_inputs is not None:
                 values = _point_stretch(snapshot, stretch, topology_inputs)
                 attr = snapshot.attributes.get(STRETCH)
@@ -451,7 +480,7 @@ def _write_metrics(obj, prefs, dirty, source_mesh=None, *, metrics=None,
             elif changed is None:
                 point_values = zip(bm.verts, _point_stretch(snapshot, stretch))
             else:
-                affected = {vert for face in changed for vert in face.verts}
+                affected = {vert for face in changed for vert in face.verts if vert.link_faces}
                 point_values = (
                     (vert, np.float32(sum(float(stretch[face.index]) for face in vert.link_faces)
                                       / len(vert.link_faces)))
@@ -459,14 +488,10 @@ def _write_metrics(obj, prefs, dirty, source_mesh=None, *, metrics=None,
                 )
             for vert, value in point_values:
                 value = float(value)
-                if vert[layer] != value:
-                    vert[layer] = value
+                if vert[stretch_layer] != value:
+                    vert[stretch_layer] = value
                     display_changed = True
-        if prefs.uv_show_orientation:
-            layer = bm.loops.layers.float.get(FLIPPED)
-            if layer is None:
-                layer = bm.loops.layers.float.new(FLIPPED)
-                display_changed = True
+        if prefs.uv_show_orientation and flipped_layer is not None:
             orientation_faces = bm.faces if changed is None else changed
             if topology_inputs is not None:
                 attr = snapshot.attributes.get(FLIPPED)
@@ -481,8 +506,8 @@ def _write_metrics(obj, prefs, dirty, source_mesh=None, *, metrics=None,
             for face in orientation_faces:
                 value = float(flipped[face.index])
                 for loop in face.loops:
-                    if loop[layer] != value:
-                        loop[layer] = value
+                    if loop[flipped_layer] != value:
+                        loop[flipped_layer] = value
                         display_changed = True
         if not display_changed:
             return

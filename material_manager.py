@@ -16,19 +16,39 @@ from .utils import StateManager, select_material_objects_by_name
 # =========================================================================
 
 class MaterialTemplateManager:
+    _template_names_cache = None
+    _template_names_stat = None
+
     @classmethod
     def get_lib_path(cls):
         addon_dir = os.path.dirname(os.path.abspath(__file__))
         return os.path.join(addon_dir, "material_templates.blend")
 
     @classmethod
+    def invalidate_cache(cls):
+        cls._template_names_cache = None
+        cls._template_names_stat = None
+
+    @classmethod
     def get_template_names(cls):
         p = cls.get_lib_path()
-        if not os.path.exists(p):
+        try:
+            st = os.stat(p)
+            stat_key = (p, st.st_mtime_ns, st.st_size)
+        except OSError:
+            cls._template_names_cache = frozenset()
+            cls._template_names_stat = (p, None, None)
             return set()
+
+        if cls._template_names_cache is not None and cls._template_names_stat == stat_key:
+            return set(cls._template_names_cache)
+
         try:
             with bpy.data.libraries.load(p) as (data_from, _):
-                return {str(n) for n in data_from.materials}
+                names = frozenset(str(n) for n in data_from.materials)
+            cls._template_names_cache = names
+            cls._template_names_stat = stat_key
+            return set(names)
         except Exception:
             return set()
 
@@ -61,6 +81,7 @@ class MaterialTemplateManager:
 
         try:
             bpy.data.libraries.write(p, mats_to_save, fake_user=True)
+            cls.invalidate_cache()
             return True
         except Exception as e:
             print("保存材质模板库失败:", e)
@@ -82,6 +103,7 @@ class MaterialTemplateManager:
                 os.remove(p)
             except Exception:
                 pass
+            cls.invalidate_cache()
             return True
 
         mats_to_save = set()
@@ -102,6 +124,7 @@ class MaterialTemplateManager:
 
         try:
             bpy.data.libraries.write(p, mats_to_save, fake_user=True)
+            cls.invalidate_cache()
             return True
         except Exception as e:
             print("更新材质模板库失败:", e)
@@ -158,6 +181,7 @@ class MaterialTemplateManager:
 
         try:
             bpy.data.libraries.write(p, mats_to_save, fake_user=True)
+            cls.invalidate_cache()
             return True
         except Exception as e:
             print("重命名材质模板库失败:", e)
@@ -787,7 +811,7 @@ class MATERIAL_PT_TemplateLibraryPopover(bpy.types.Panel):
         for name in templates:
             row = col.row(align=True)
             mat = bpy.data.materials.get(name)
-            prev = mat.preview_ensure() if (mat and hasattr(mat, 'preview_ensure')) else (mat.preview if mat else None)
+            prev = mat.preview if mat else None
             icon_val = prev.icon_id if prev else 0
             
             # 左侧载入按钮（占满剩余宽度，支持右键菜单修改命名）
@@ -1899,8 +1923,8 @@ class MATERIAL_UL_CustomList(bpy.types.UIList):
 
         row = layout.row(align=True)
 
-        # 1. 预览图标（自动调度后台渲染并实时刷新）
-        prev = mat.preview_ensure() if (mat and hasattr(mat, 'preview_ensure')) else (mat.preview if mat else None)
+        # 1. 预览图标（仅安全读取已有预览，避免 UI 绘制期派发后台渲染竞态）
+        prev = mat.preview if mat else None
         if prev and prev.icon_id:
             row.template_icon(prev.icon_id, scale=1.0)
         else:

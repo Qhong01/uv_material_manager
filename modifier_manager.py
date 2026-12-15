@@ -267,7 +267,9 @@ class ModifierAutoSync:
     def update_handler(cls, scene, depsgraph):
         state = cls.get_state(scene)
         history = _modifier_history(scene)
-        if not state or state.is_syncing or (history and history.is_restoring):
+        if (not state or state.is_syncing
+                or (history and history.is_restoring)
+                or _UNDO_RUNTIME_STATE.get(scene.name, {}).get('is_restoring', False)):
             return
 
         if hasattr(scene, "um_auto_sync_modifiers") and not scene.um_auto_sync_modifiers:
@@ -435,6 +437,7 @@ def modifier_sync_reset_handler(*args):
 
 @persistent
 def modifier_sync_load_post(*args):
+    _UNDO_RUNTIME_STATE.clear()
     bpy.context.window_manager.um_modifier_sync_histories.clear()
     modifier_sync_reset_handler(*args)
 
@@ -854,11 +857,23 @@ def _participant_key(change, object_name):
     return json.dumps([object_name, change['modifier'], change['type'], change['property']])
 
 
+_UNDO_RUNTIME_STATE = {}
+
+
 @persistent
 def modifier_sync_undo_pre(*_args):
     # Native RNA edits push their undo step before depsgraph callbacks write
     # recipients. Keep those recipient edits paired with the source edit.
-    for history in bpy.context.window_manager.um_modifier_sync_histories:
+    # Store temporary undo baseline in pure Python memory (avoid mutating
+    # WindowManager RNA inside undo_pre, and skip scenes with sync disabled).
+    _UNDO_RUNTIME_STATE.clear()
+    wm = getattr(bpy.context, 'window_manager', None)
+    if wm is None:
+        return
+    for history in wm.um_modifier_sync_histories:
+        scene = bpy.data.scenes.get(history.scene_name)
+        if scene is None or not getattr(scene, 'um_auto_sync_modifiers', False):
+            continue
         baseline, participants = {}, {}
         for entry in history.changes:
             for change in json.loads(entry.data):
@@ -887,13 +902,21 @@ def modifier_sync_undo_pre(*_args):
                         'modifier': change['modifier'], 'type': change['type'],
                         'property': change['property'], 'value': value,
                     }
-        history.undo_baseline = json.dumps(baseline)
-        history.undo_participants = json.dumps(participants)
-        history.is_restoring = True
+        _UNDO_RUNTIME_STATE[history.scene_name] = {
+            'baseline': baseline,
+            'participants': participants,
+            'is_restoring': True,
+        }
 
 
 def _restore_modifier_history(history, direction):
-    expected = json.loads(history.undo_baseline or '{}')
+    runtime = _UNDO_RUNTIME_STATE.get(history.scene_name)
+    if runtime is not None:
+        expected = dict(runtime['baseline'])
+        undo_participants = runtime['participants']
+    else:
+        expected = json.loads(history.undo_baseline or '{}')
+        undo_participants = json.loads(history.undo_participants or '{}')
     indices = (range(history.change_cursor - 1, -1, -1) if direction < 0
                else range(history.change_cursor, len(history.changes)))
     planned, records, valid_keys = [], {}, set()
@@ -927,7 +950,7 @@ def _restore_modifier_history(history, direction):
         if _history_key(change) in valid_keys:
             protected.add(_participant_key(change, change['source']))
             protected.update(_participant_key(change, target['object']) for target in change['targets'])
-    for key, participant in json.loads(history.undo_participants or '{}').items():
+    for key, participant in undo_participants.items():
         if key in protected:
             continue
         mod = _history_modifier(participant, participant['source'])
@@ -1002,7 +1025,11 @@ def _restore_added_modifier(history, change, direction):
 
 
 def _restore_modifier_sync_history(direction):
-    histories = bpy.context.window_manager.um_modifier_sync_histories
+    wm = getattr(bpy.context, 'window_manager', None)
+    if wm is None:
+        _UNDO_RUNTIME_STATE.clear()
+        return
+    histories = wm.um_modifier_sync_histories
     try:
         for history in histories:
             scene = bpy.data.scenes.get(history.scene_name)
@@ -1010,8 +1037,10 @@ def _restore_modifier_sync_history(direction):
                 _restore_modifier_history(history, direction)
         modifier_sync_reset_handler()
     finally:
+        _UNDO_RUNTIME_STATE.clear()
         for history in histories:
-            history.is_restoring = False
+            if history.is_restoring:
+                history.is_restoring = False
 
 
 @persistent
@@ -2223,6 +2252,7 @@ def register():
             handler_list.append(handler)
 
 def unregister():
+    _UNDO_RUNTIME_STATE.clear()
     if bpy.app.timers.is_registered(_finish_modifier_operation):
         bpy.app.timers.unregister(_finish_modifier_operation)
     if depsgraph_update_handler in bpy.app.handlers.depsgraph_update_post:

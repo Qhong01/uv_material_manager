@@ -95,40 +95,143 @@ class UMProperties(PropertyGroup):
         description="控制是否启用全局材质同步"
     )
 
+_SELECTED_MAT_DEBOUNCE_SECONDS = 0.08
+_selected_mat_due = 0.0
+_last_material_list_state = None
+
+
+def _tag_view3d_ui_redraw():
+    wm = getattr(bpy.context, 'window_manager', None)
+    if wm is None:
+        return
+    for window in wm.windows:
+        screen = getattr(window, 'screen', None)
+        if screen is None:
+            continue
+        for area in screen.areas:
+            if area.type == 'VIEW_3D':
+                for region in area.regions:
+                    if region.type == 'UI':
+                        region.tag_redraw()
+
+
+def _compute_selected_material(context):
+    um_props = getattr(getattr(context, 'scene', None), 'um_props', None)
+    if um_props is None:
+        return
+
+    if context.mode != 'EDIT_MESH' or not context.selected_objects:
+        if um_props.edit_mode_selection:
+            um_props.edit_mode_selection = False
+        if um_props.selected_material_names:
+            um_props.selected_material_names = ""
+        return
+
+    if not um_props.edit_mode_selection:
+        um_props.edit_mode_selection = True
+
+    current_selected = set()
+    for obj in context.selected_objects:
+        if obj.type != 'MESH' or obj.data is None or not obj.material_slots:
+            continue
+        total_face_sel = getattr(obj.data, 'total_face_sel', -1)
+        if total_face_sel == 0:
+            continue
+        slot_mats = [slot.material for slot in obj.material_slots]
+        slot_count = len(slot_mats)
+        if slot_count == 1:
+            mat = slot_mats[0]
+            if mat is not None and total_face_sel > 0:
+                current_selected.add(mat.name)
+                continue
+        unique_slot_names = {m.name for m in slot_mats if m is not None}
+        if not unique_slot_names or unique_slot_names.issubset(current_selected):
+            continue
+        try:
+            bm = bmesh.from_edit_mesh(obj.data)
+            for face in bm.faces:
+                if not face.select:
+                    continue
+                mat_idx = face.material_index
+                if 0 <= mat_idx < slot_count:
+                    mat = slot_mats[mat_idx]
+                    if mat is not None:
+                        current_selected.add(mat.name)
+                        if unique_slot_names.issubset(current_selected):
+                            break
+        except Exception:
+            pass
+
+    new_selected = ";".join(sorted(current_selected))
+    if um_props.selected_material_names != new_selected:
+        um_props.selected_material_names = new_selected
+        _tag_view3d_ui_redraw()
+
+
+def _deferred_selected_material_update():
+    now = time.monotonic()
+    remaining = _selected_mat_due - now
+    if remaining > 0.005:
+        return remaining
+    context = bpy.context
+    if context is not None and getattr(context, 'scene', None) is not None:
+        _compute_selected_material(context)
+    return None
+
+
+def _cancel_selected_material_timer():
+    if bpy.app.timers.is_registered(_deferred_selected_material_update):
+        bpy.app.timers.unregister(_deferred_selected_material_update)
+
+
 # 更新选中材质（编辑模式多面高亮）
 @persistent
 def update_selected_material(scene, depsgraph=None):
+    global _selected_mat_due
     context = bpy.context
     if not hasattr(context, 'scene') or not context.scene:
         return
     if not hasattr(context.scene, 'um_props'):
         return
-    um_props = context.scene.um_props
-    current_selected = set()
-    um_props.edit_mode_selection = False
 
-    if context.mode == 'EDIT_MESH' and context.selected_objects:
-        um_props.edit_mode_selection = True
-        for obj in context.selected_objects:
-            if obj.type == 'MESH':
-                try:
-                    bm = bmesh.from_edit_mesh(obj.data)
-                    selected_faces = [f for f in bm.faces if f.select]
-                    for face in selected_faces:
-                        if face.material_index < len(obj.material_slots):
-                            mat = obj.material_slots[face.material_index].material
-                            if mat:
-                                current_selected.add(mat.name)
-                except Exception:
-                    pass
+    if context.mode != 'EDIT_MESH' or not context.selected_objects:
+        _cancel_selected_material_timer()
+        _compute_selected_material(context)
+        return
 
-    new_selected = ";".join(sorted(current_selected))
-    if um_props.selected_material_names != new_selected:
-        um_props.selected_material_names = new_selected
+    if depsgraph is None or bpy.app.background:
+        _compute_selected_material(context)
+        return
+
+    needs_bmesh_scan = False
+    for obj in context.selected_objects:
+        if obj.type != 'MESH' or obj.data is None or not obj.material_slots:
+            continue
+        total_face_sel = getattr(obj.data, 'total_face_sel', -1)
+        if total_face_sel == 0:
+            continue
+        if len(obj.material_slots) > 1 or total_face_sel < 0:
+            needs_bmesh_scan = True
+            break
+
+    if not needs_bmesh_scan:
+        _cancel_selected_material_timer()
+        _compute_selected_material(context)
+        return
+
+    _selected_mat_due = time.monotonic() + _SELECTED_MAT_DEBOUNCE_SECONDS
+    if not bpy.app.timers.is_registered(_deferred_selected_material_update):
+        bpy.app.timers.register(
+            _deferred_selected_material_update,
+            first_interval=_SELECTED_MAT_DEBOUNCE_SECONDS,
+        )
 
 # 重置并刷新材质信息函数 (文件打开事件)
 @persistent
 def reset_material_info(filepath=None, scene=None):
+    global _last_material_list_state
+    _last_material_list_state = None
+    _cancel_selected_material_timer()
     context = bpy.context
     if not hasattr(context, 'scene') or not context.scene:
         return
@@ -145,33 +248,70 @@ def _is_uv_preview_material(material):
     return bool(material.get('uvmm_native_preview', False)) or material.name.startswith('.UVMM Material Preview')
 
 
+def _has_temporary_checker_node(material):
+    tree = getattr(material, 'node_tree', None)
+    if tree is None:
+        return False
+    for node in tree.nodes:
+        if node.get('uvmm_checker_shader') or node.get('uvmm_workbench_checker'):
+            return True
+    return False
+
+
+def _model_checker_busy(scene):
+    if scene is not None and hasattr(scene, 'model_checker_state'):
+        mc_state = scene.model_checker_state
+        if getattr(mc_state, 'refresh_in_progress', False):
+            return True
+    try:
+        from .model_checker import overlay as mc_overlay
+        if getattr(mc_overlay, '_SUSPENDED', False):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 # 更新材质列表及自动调度缩略图生成与刷新
 @persistent
 def update_material_list_handler(scene=None, depsgraph=None):
+    global _last_material_list_state
     context = bpy.context
     if not hasattr(context, 'scene') or not context.scene:
         return
     if not hasattr(context.scene, 'um_props'):
         return
     props = context.scene.um_props
-    managed_materials = {item.material for item in props.material_collection if item.material is not None}
-    materials = set()
+    mc_busy = _model_checker_busy(context.scene)
+    has_mat_update = False
 
     # 若 depsgraph 存在更新，检查材质或着色器变动，主动触发缩略图后台重载
-    if depsgraph:
+    # 注意：UV 综合检查刷新材质节点或撤销/保存期间严禁触发后台 preview.reload()，
+    # 否则会与主线程节点改动/撤销内存释放竞态导致 Blender 闪退。
+    if depsgraph and not mc_busy:
+        managed_materials = None
         refreshed = set()
         for update in depsgraph.updates:
             if isinstance(update.id, bpy.types.Material):
+                has_mat_update = True
                 # Never start preview jobs on evaluated IDs or transient UV
                 # diagnostic shaders that can disappear on operator redo.
                 material = update.id.original or update.id
-                if _is_uv_preview_material(material) or material in refreshed:
+                if (_is_uv_preview_material(material)
+                        or _has_temporary_checker_node(material)
+                        or material in refreshed):
                     continue
                 refreshed.add(material)
                 try:
                     preview = material.preview
-                    if preview is None and material in managed_materials:
-                        preview = material.preview_ensure()
+                    if preview is None:
+                        if managed_materials is None:
+                            managed_materials = {
+                                item.material for item in props.material_collection
+                                if item.material is not None
+                            }
+                        if material in managed_materials:
+                            preview = material.preview_ensure()
                     if preview is not None:
                         preview.reload()
                 except (AttributeError, ReferenceError, RuntimeError):
@@ -179,9 +319,29 @@ def update_material_list_handler(scene=None, depsgraph=None):
 
     # 优先收集选中物体的材质，若无多选则读取活动物体材质
     scan_objs = [o for o in context.selected_objects if o.type == 'MESH']
-    if not scan_objs and context.active_object and context.active_object.type == 'MESH':
-        scan_objs = [context.active_object]
+    active_obj = context.active_object
+    if not scan_objs and active_obj and active_obj.type == 'MESH':
+        scan_objs = [active_obj]
 
+    slot_ptrs = tuple(
+        slot.material.as_pointer()
+        for obj in scan_objs
+        for slot in obj.material_slots
+        if slot.material is not None
+    )
+    curr_len = len(props.material_collection)
+    state_sig = (
+        context.scene.as_pointer(),
+        active_obj.as_pointer() if active_obj is not None else 0,
+        tuple(obj.as_pointer() for obj in scan_objs),
+        slot_ptrs,
+        curr_len,
+    )
+    if depsgraph is not None and not has_mat_update and _last_material_list_state == state_sig:
+        return
+
+    managed_materials = {item.material for item in props.material_collection if item.material is not None}
+    materials = set()
     for obj in scan_objs:
         for slot in obj.material_slots:
             if slot.material:
@@ -190,7 +350,6 @@ def update_material_list_handler(scene=None, depsgraph=None):
 
     new_materials = sorted(materials, key=lambda x: x.name)
 
-    curr_len = len(props.material_collection)
     need_update = (curr_len != len(new_materials))
     if not need_update:
         for i, mat in enumerate(new_materials):
@@ -203,11 +362,22 @@ def update_material_list_handler(scene=None, depsgraph=None):
         for mat in new_materials:
             item = props.material_collection.add()
             item.material = mat
-            if mat not in managed_materials and mat.preview is None:
+            if (not mc_busy
+                    and mat not in managed_materials
+                    and mat.preview is None
+                    and not _has_temporary_checker_node(mat)):
                 try:
                     mat.preview_ensure()
                 except (AttributeError, ReferenceError, RuntimeError):
                     pass
+
+    _last_material_list_state = (
+        state_sig[0],
+        state_sig[1],
+        state_sig[2],
+        state_sig[3],
+        len(props.material_collection),
+    )
 
 _material_enum_cache = []
 
@@ -218,7 +388,7 @@ def get_scene_materials_items(self, context):
         for i, mat in enumerate(bpy.data.materials):
             if _is_uv_preview_material(mat):
                 continue
-            prev = mat.preview_ensure() if hasattr(mat, 'preview_ensure') else mat.preview
+            prev = mat.preview
             icon_id = prev.icon_id if prev else 0
             items.append((mat.name, mat.name, f"选择材质: {mat.name}", icon_id, i))
     if not items:
@@ -302,6 +472,9 @@ def register():
 
 # 注销函数
 def unregister():
+    global _last_material_list_state
+    _last_material_list_state = None
+    _cancel_selected_material_timer()
     if update_material_list_handler in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(update_material_list_handler)
     if update_selected_material in bpy.app.handlers.depsgraph_update_post:

@@ -17,14 +17,17 @@ def _key_signature(item):
     )
 
 
+_POLL_INTERVAL_SECONDS = 3.0
+
+
 def _sync_user_shortcuts():
     window_manager = bpy.context.window_manager
     if window_manager is None:
-        return 1.0
+        return _POLL_INTERVAL_SECONDS
     user_config = window_manager.keyconfigs.user
     addon_config = window_manager.keyconfigs.addon
     if user_config is None or addon_config is None:
-        return 1.0
+        return _POLL_INTERVAL_SECONDS
 
     source_items = {
         name: {source_id: [] for source_id in _MIRRORS}
@@ -83,7 +86,7 @@ def _sync_user_shortcuts():
                     head=True,
                 )
                 mirror.direction = source.direction
-    return 1.0
+    return _POLL_INTERVAL_SECONDS
 
 
 def register():

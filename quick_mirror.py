@@ -179,7 +179,7 @@ class OBJECT_OT_QuickMirrorGesture(Operator):
                 (state.anchor_x + _APPLY_RADIUS * math.cos(end_angle),
                  state.anchor_y + _APPLY_RADIUS * math.sin(end_angle)),
             ))
-        shader = gpu.shader.from_builtin('UNIFORM_COLOR')
+        shader = _get_uniform_shader()
         batch = batch_for_shader(shader, 'LINES', {'pos': ring_points})
         try:
             gpu.state.blend_set('ALPHA')
@@ -591,6 +591,16 @@ class OBJECT_OT_QuickMirrorGesture(Operator):
         return {'FINISHED'}
 
 
+_UNIFORM_SHADER = None
+
+
+def _get_uniform_shader():
+    global _UNIFORM_SHADER
+    if _UNIFORM_SHADER is None:
+        _UNIFORM_SHADER = gpu.shader.from_builtin('UNIFORM_COLOR')
+    return _UNIFORM_SHADER
+
+
 _CLASSES = (QuickMirrorRuntimeState, OBJECT_OT_QuickMirrorGesture)
 
 
@@ -607,6 +617,8 @@ def register():
 
 
 def unregister():
+    global _UNIFORM_SHADER
+    _UNIFORM_SHADER = None
     if hasattr(bpy.types.Scene, 'quick_mirror_runtime'):
         del bpy.types.Scene.quick_mirror_runtime
     for cls in reversed(_CLASSES):

@@ -119,14 +119,14 @@ class M_Cleaner:
     def merge_by_name(objects, materials):
         # merge materials with the same name
         materials_by_name = sorted([material for material in materials], key=lambda material: material.name)
-        raw_cond = re.compile('.*\.\d{3}$') # xxx.001, xxx.002, ...
+        raw_cond = re.compile(r'.*\.\d{3}$') # xxx.001, xxx.002, ...
         # for objects material slots
         for obj in objects:
             material_slots = [slot for slot in obj.material_slots if slot.material is not None and not slot.is_property_readonly('material')]
             for material_slot in material_slots:
                 material = material_slot.material
                 material_name_truncated = re.escape(material.name[:-4] if re.match(raw_cond, material.name) else material.name)
-                material_cond = re.compile('^' + material_name_truncated + '$|^' + material_name_truncated + '\.\d{3}$')    # material_name.001, material_name.002, ...
+                material_cond = re.compile(r'^' + material_name_truncated + r'$|^' + material_name_truncated + r'\.\d{3}$')    # material_name.001, material_name.002, ...
                 material_to_change = next(iter([material for material in materials_by_name if re.match(material_cond, material.name)]), None)
                 if material_to_change and material != material_to_change:
                     material_slot.material = material_to_change

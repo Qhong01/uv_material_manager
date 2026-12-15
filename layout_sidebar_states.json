@@ -161,5 +161,16 @@
     "show_region_toolbar": false,
     "use_image_pin": true,
     "active_panel_category": "UV Tools"
+  },
+  "1797289890402": {
+    "show_region_ui": true,
+    "show_region_toolbar": true,
+    "browse_mode": "ASSETS",
+    "asset_library_reference": "ALL",
+    "catalog_id": "5aa1e850-79d7-41c1-ab5d-dee499f86eff",
+    "import_method": "FOLLOW_PREFS",
+    "display_type": "THUMBNAIL",
+    "filter_search": "",
+    "directory": ""
   }
 }

@@ -128,7 +128,13 @@ def _dashed_screen_segments(points, closed, dash_length=7.0, gap_length=5.0):
     return result
 
 
+_SNAPSHOT_CACHE_RAW = None
+_SNAPSHOT_CACHE_PARSED = None
+_POLYLINE_SHADER = None
+
+
 def _draw_original_position(snapshot_json, area_pointer):
+    global _SNAPSHOT_CACHE_RAW, _SNAPSHOT_CACHE_PARSED, _POLYLINE_SHADER
     context = bpy.context
     area = context.area
     region = context.region
@@ -143,19 +149,26 @@ def _draw_original_position(snapshot_json, area_pointer):
     from gpu_extras.batch import batch_for_shader
     from mathutils import Matrix
 
-    data = json.loads(snapshot_json)
-    world_matrix = Matrix(data['world_matrix'])
+    if snapshot_json != _SNAPSHOT_CACHE_RAW or _SNAPSHOT_CACHE_PARSED is None:
+        data = json.loads(snapshot_json)
+        world_matrix = Matrix(data['world_matrix'])
+        world_coords = tuple(world_matrix @ Vector(coord) for coord in data['coords'])
+        _SNAPSHOT_CACHE_RAW = snapshot_json
+        _SNAPSHOT_CACHE_PARSED = (world_coords, bool(data.get('closed', False)))
+
+    world_coords, closed = _SNAPSHOT_CACHE_PARSED
     projected = []
-    for coord in data['coords']:
-        point = location_3d_to_region_2d(
-            region, region_3d, world_matrix @ Vector(coord))
+    for world_coord in world_coords:
+        point = location_3d_to_region_2d(region, region_3d, world_coord)
         projected.append(Vector(point) if point is not None else None)
-    dashes = _dashed_screen_segments(projected, data.get('closed', False))
+    dashes = _dashed_screen_segments(projected, closed)
     if not dashes:
         return
 
     positions = [(point.x, point.y, 0.0) for point in dashes]
-    shader = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+    if _POLYLINE_SHADER is None:
+        _POLYLINE_SHADER = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+    shader = _POLYLINE_SHADER
     batch = batch_for_shader(shader, 'LINES', {'pos': positions})
     previous_blend = gpu.state.blend_get()
     previous_depth_test = gpu.state.depth_test_get()
@@ -748,6 +761,10 @@ def register():
 
 
 def unregister():
+    global _SNAPSHOT_CACHE_RAW, _SNAPSHOT_CACHE_PARSED, _POLYLINE_SHADER
+    _SNAPSHOT_CACHE_RAW = None
+    _SNAPSHOT_CACHE_PARSED = None
+    _POLYLINE_SHADER = None
     if hasattr(bpy.types.Scene, 'edge_rail_rotate_settings'):
         del bpy.types.Scene.edge_rail_rotate_settings
     for cls in reversed(_CLASSES):
