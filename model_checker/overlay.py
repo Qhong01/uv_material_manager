@@ -14,15 +14,32 @@ _DRAW_HANDLE = None
 _FEEDBACK_DRAW_HANDLE = None
 _FEEDBACK_SHADER = None
 _DRAW_CACHE = {}
+_PREPARED_SURFACES = {}
+_PENDING_SURFACE_TARGETS = {}
 _FEEDBACK_DURATION = 4.5
 _SUSPENDED = False
+
+
+def _stop_surface_prepare_timer():
+    if bpy.app.timers.is_registered(_prepare_surface_timer):
+        bpy.app.timers.unregister(_prepare_surface_timer)
+
+
+def _schedule_surface_prepare(interval=0.0):
+    if _SUSPENDED:
+        return
+    if not bpy.app.timers.is_registered(_prepare_surface_timer):
+        bpy.app.timers.register(_prepare_surface_timer, first_interval=interval)
 
 
 def set_suspended(suspended):
     global _SUSPENDED
     _SUSPENDED = bool(suspended)
     if _SUSPENDED:
+        _stop_surface_prepare_timer()
         _DRAW_CACHE.clear()
+        _PREPARED_SURFACES.clear()
+        _PENDING_SURFACE_TARGETS.clear()
 
 
 def _fallback_checker_texture():
@@ -147,7 +164,8 @@ class _SurfaceChunks:
             chunk[4].draw(shader)
 
 
-def _surface_batch(obj, depsgraph, cached_indices, slots=()):
+def _extract_surface_arrays(obj, depsgraph, slots=()):
+    """Extract contiguous surface triangle & attribute arrays outside draw callbacks."""
     from . import native_preview
 
     evaluated = obj.evaluated_get(depsgraph)
@@ -217,12 +235,86 @@ def _surface_batch(obj, depsgraph, cached_indices, slots=()):
             np.concatenate((coordinates[corners], normals, metrics, uv, checker_mask[:, None]), axis=1),
             dtype=np.float32,
         )
-        batch = cached_indices if isinstance(cached_indices, _SurfaceChunks) else _SurfaceChunks()
-        batch.update(triangles, packed)
-        return batch, batch
+        return np.ascontiguousarray(triangles, dtype=np.int32), packed
     finally:
         if temporary:
             evaluated.to_mesh_clear()
+
+
+def _surface_batch(obj, depsgraph, cached_indices, slots=()):
+    triangles, packed = _extract_surface_arrays(obj, depsgraph, slots)
+    if triangles is None or packed is None:
+        return None, None
+    batch = cached_indices if isinstance(cached_indices, _SurfaceChunks) else _SurfaceChunks()
+    batch.update(triangles, packed)
+    return batch, batch
+
+
+def _tag_view3d_redraw():
+    wm = getattr(bpy.context, "window_manager", None)
+    if wm is None:
+        return
+    for window in wm.windows:
+        screen = getattr(window, "screen", None)
+        if screen is None:
+            continue
+        for area in screen.areas:
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+
+
+def _prepare_surface_timer():
+    """Build surface arrays on the main thread outside Blender's draw loop.
+
+    Calling evaluated.to_mesh() or calc_loop_triangles() inside a SpaceView3D
+    draw handler can race with Blender's draw manager and edit-mesh caches.
+    """
+    if _SUSPENDED or not _PENDING_SURFACE_TARGETS:
+        return None
+    context = bpy.context
+    scene = getattr(context, "scene", None)
+    if scene is None or not hasattr(scene, "model_checker_state"):
+        _PENDING_SURFACE_TARGETS.clear()
+        return None
+    state = scene.model_checker_state
+    if state.refresh_in_progress:
+        return 0.05
+    if _edit_transform_active(getattr(context, "window", None)):
+        return 0.05
+
+    scene_ptr = scene.as_pointer()
+    depsgraph = context.evaluated_depsgraph_get()
+    objects_by_uid = {
+        obj.session_uid: obj for obj in scene.objects
+        if obj.type == 'MESH' and obj.data is not None
+    }
+    deadline = time.perf_counter() + 0.012
+    prepared_any = False
+    for target_key in tuple(_PENDING_SURFACE_TARGETS.keys()):
+        target_scene_ptr, obj_uid = target_key
+        if target_scene_ptr != scene_ptr:
+            _PENDING_SURFACE_TARGETS.pop(target_key, None)
+            continue
+        signature = _PENDING_SURFACE_TARGETS.pop(target_key, None)
+        if signature is None:
+            continue
+        obj = objects_by_uid.get(obj_uid)
+        if obj is None or obj.data.uv_layers.active is None:
+            _PREPARED_SURFACES.pop(target_key, None)
+            continue
+        slots = signature[3]
+        try:
+            triangles, packed = _extract_surface_arrays(obj, depsgraph, slots)
+        except (ReferenceError, RuntimeError, ValueError):
+            continue
+        _PREPARED_SURFACES[target_key] = (signature, triangles, packed)
+        prepared_any = True
+        if _PENDING_SURFACE_TARGETS and time.perf_counter() >= deadline:
+            break
+
+    if prepared_any:
+        _tag_view3d_redraw()
+    return 0.01 if _PENDING_SURFACE_TARGETS else None
 
 
 def _surface_draw_flags(state, shading_type):
@@ -295,7 +387,7 @@ def _draw_surface_checks(context, scene, state):
                     return
                 show_checker = False
                 checker_tex = cached['fallback_tex']
-    depsgraph = context.evaluated_depsgraph_get()
+    scene_ptr = scene.as_pointer()
     shader.bind()
     style_buffer = gpu.types.GPUUniformBuf(gpu.types.Buffer('FLOAT', len(style), style))
     shader.uniform_block('style', style_buffer)
@@ -305,6 +397,7 @@ def _draw_surface_checks(context, scene, state):
     # unbound descriptor crashes on Vulkan and strict OpenGL drivers.
     shader.uniform_sampler('checkerImage', checker_tex)
     modal_active = _edit_transform_active(context.window)
+    needs_schedule = False
     gpu.state.depth_test_set('LESS_EQUAL')
     gpu.state.depth_mask_set(False)
     gpu.state.blend_set('ALPHA')
@@ -322,14 +415,23 @@ def _draw_surface_checks(context, scene, state):
             if not show_metrics and not slots:
                 continue
             key = obj.session_uid
+            target_key = (scene_ptr, key)
             signature = (obj.data.session_uid, obj.mode, active_uv.name, slots)
             entry = batches.get(key)
-            needs_rebuild = entry is None or entry[0] != signature or entry[3]
-            if needs_rebuild and not (modal_active and entry is not None and entry[1] is not None):
-                buffers = entry[2] if entry is not None and entry[0] == signature else None
-                batch, buffers = _surface_batch(obj, depsgraph, buffers, slots)
-                entry = signature, batch, buffers, False
+            prepared = _PREPARED_SURFACES.pop(target_key, None)
+            if prepared is not None and prepared[0] == signature:
+                _, triangles, packed = prepared
+                if triangles is None or packed is None:
+                    entry = signature, None, None, False
+                else:
+                    buffers = entry[2] if entry is not None and entry[0] == signature else None
+                    batch = buffers if isinstance(buffers, _SurfaceChunks) else _SurfaceChunks()
+                    batch.update(triangles, packed)
+                    entry = signature, batch, batch, False
                 batches[key] = entry
+            elif entry is None or entry[0] != signature or entry[3]:
+                _PENDING_SURFACE_TARGETS[target_key] = signature
+                needs_schedule = True
             if entry is not None and entry[1] is not None:
                 world = obj.matrix_world
                 shader.uniform_float('projection', context.region_data.perspective_matrix @ world)
@@ -339,6 +441,8 @@ def _draw_surface_checks(context, scene, state):
         gpu.state.depth_mask_set(True)
         gpu.state.depth_test_set('NONE')
         gpu.state.blend_set('NONE')
+    if needs_schedule:
+        _schedule_surface_prepare(0.05 if modal_active else 0.0)
 
 
 def _active_uv_layer(obj, bm):
@@ -366,7 +470,9 @@ def _collect_boundary_edges(obj, lines):
     bm = bmesh.from_edit_mesh(mesh) if obj.mode == 'EDIT' else bmesh.new()
     if obj.mode != 'EDIT':
         bm.from_mesh(mesh)
-    bm.normal_update()
+        bm.normal_update()
+    elif not getattr(bm, 'is_valid', True):
+        return
     uv_layer = _active_uv_layer(obj, bm)
     if uv_layer is None:
         if obj.mode != 'EDIT':
@@ -709,7 +815,10 @@ def _invalidate_overlay_cache(scene, depsgraph):
 
 @persistent
 def _clear_overlay_cache(_dummy):
+    _stop_surface_prepare_timer()
     _DRAW_CACHE.clear()
+    _PREPARED_SURFACES.clear()
+    _PENDING_SURFACE_TARGETS.clear()
 
 
 def register_draw_handler():
@@ -729,11 +838,14 @@ def register_draw_handler():
 def unregister_draw_handler():
     global _DRAW_HANDLE, _FEEDBACK_DRAW_HANDLE, _FEEDBACK_SHADER, _SUSPENDED
     _SUSPENDED = False
+    _stop_surface_prepare_timer()
     if _invalidate_overlay_cache in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(_invalidate_overlay_cache)
     if _clear_overlay_cache in bpy.app.handlers.load_pre:
         bpy.app.handlers.load_pre.remove(_clear_overlay_cache)
     _DRAW_CACHE.clear()
+    _PREPARED_SURFACES.clear()
+    _PENDING_SURFACE_TARGETS.clear()
     if bpy.app.timers.is_registered(_check_feedback_timer):
         bpy.app.timers.unregister(_check_feedback_timer)
     for scene in bpy.data.scenes:

@@ -95,7 +95,7 @@ def _ensure_display_attribute(mesh, edit_mode=False, domain='CORNER'):
                 bm.verts.layers.float_color.new(name)
             else:
                 bm.loops.layers.float_color.new(name)
-            bmesh.update_edit_mesh(mesh, loop_triangles=True, destructive=False)
+            bmesh.update_edit_mesh(mesh, loop_triangles=True, destructive=True)
             attribute = mesh.color_attributes.get(name)
         else:
             attribute = mesh.color_attributes.new(name=name, type='FLOAT_COLOR', domain=domain)

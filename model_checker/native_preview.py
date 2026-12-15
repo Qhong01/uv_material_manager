@@ -61,12 +61,13 @@ def suspend_for_save():
         for name in (STRETCH, FLIPPED):
             if mesh.is_editmode:
                 bm = bmesh.from_edit_mesh(mesh)
+                if not getattr(bm, 'is_valid', True):
+                    continue
                 layers = bm.verts.layers.float if name == STRETCH else bm.loops.layers.float
                 layer = layers.get(name)
                 if layer is not None:
                     layers.remove(layer)
-                    bm.normal_update()
-                    bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
+                    bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=True)
             else:
                 attr = mesh.attributes.get(name)
                 if attr is not None:
@@ -95,6 +96,8 @@ def _mesh_snapshot(mesh, destination=None):
                 snapshot['uvmm_native_scratch'] = True
             state.uv_native_scratch = snapshot.name
     bm = bmesh.from_edit_mesh(mesh)
+    if not getattr(bm, 'is_valid', True):
+        return snapshot
     bm.verts.ensure_lookup_table()
     bm.edges.ensure_lookup_table()
     bm.faces.ensure_lookup_table()
@@ -430,6 +433,7 @@ def _write_metrics(obj, prefs, dirty, source_mesh=None, *, metrics=None,
         if not getattr(bm, 'is_valid', True):
             return
         display_changed = False
+        layers_added = False
         stretch_layer = None
         flipped_layer = None
         # Allocate any missing BMesh CustomData layers BEFORE capturing BMFace /
@@ -440,11 +444,13 @@ def _write_metrics(obj, prefs, dirty, source_mesh=None, *, metrics=None,
             if stretch_layer is None:
                 stretch_layer = bm.verts.layers.float.new(STRETCH)
                 display_changed = True
+                layers_added = True
         if prefs.uv_show_orientation:
             flipped_layer = bm.loops.layers.float.get(FLIPPED)
             if flipped_layer is None:
                 flipped_layer = bm.loops.layers.float.new(FLIPPED)
                 display_changed = True
+                layers_added = True
         bm.verts.ensure_lookup_table()
         bm.edges.ensure_lookup_table()
         bm.faces.ensure_lookup_table()
@@ -511,14 +517,20 @@ def _write_metrics(obj, prefs, dirty, source_mesh=None, *, metrics=None,
                         display_changed = True
         if not display_changed:
             return
-        state = bpy.context.scene.model_checker_state
-        entry = diagnostic._find_mesh_state(state, mesh)
-        if state.refresh_in_progress and entry is not None:
-            entry.native_pending_publish = True
-            if not bpy.app.timers.is_registered(_publish_edit_metrics):
-                bpy.app.timers.register(_publish_edit_metrics, first_interval=0.02)
+        if layers_added:
+            # Adding a CustomData layer reallocates every BMVert/BMLoop block;
+            # notify Blender immediately with destructive=True so draw/UV caches
+            # never read stale CustomData offsets.
+            bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=True)
         else:
-            bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
+            state = bpy.context.scene.model_checker_state
+            entry = diagnostic._find_mesh_state(state, mesh)
+            if state.refresh_in_progress and entry is not None:
+                entry.native_pending_publish = True
+                if not bpy.app.timers.is_registered(_publish_edit_metrics):
+                    bpy.app.timers.register(_publish_edit_metrics, first_interval=0.02)
+            else:
+                bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
     else:
         stretch, flipped = diagnostic._object_face_stats(
             obj, mesh.uv_layers.active, prefs, stats_dirty=dirty)
