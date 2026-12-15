@@ -822,15 +822,22 @@ def strip_suffix_by_pattern(name, regex):
 
 
 def _collect_scope_objects(context, scope):
+    view_layer = getattr(context, 'view_layer', None)
+    scene = getattr(context, 'scene', None)
     if scope == 'SELECTED':
-        source = getattr(context, 'selected_objects', ())
+        source = getattr(context, 'selected_objects', None)
+        if not source and view_layer is not None:
+            source = [obj for obj in view_layer.objects if obj.select_get(view_layer=view_layer)]
+        elif source is None:
+            source = ()
     elif scope == 'VISIBLE':
         source = getattr(context, 'visible_objects', None)
         if source is None:
-            scene = getattr(context, 'scene', None)
-            source = [obj for obj in (scene.objects if scene else ()) if obj.visible_get()]
+            if view_layer is not None:
+                source = [obj for obj in view_layer.objects if obj.visible_get(view_layer=view_layer)]
+            else:
+                source = [obj for obj in (scene.objects if scene else ()) if obj.visible_get()]
     else:
-        scene = getattr(context, 'scene', None)
         source = scene.objects if scene else ()
     return sorted(list(source), key=lambda item: item.name)
 
@@ -1169,6 +1176,380 @@ class UVMMBatchRenamerState(PropertyGroup):
     preview_invalid_count: IntProperty(default=0)
 
 
+_RENAMER_WINDOW_PTR = 0
+_SAVED_ACTIVE_SECTION = None
+_GUARDED_PREF_POLLS = {}
+
+
+def _find_renamer_window(wm=None):
+    if not _RENAMER_WINDOW_PTR:
+        return None
+    manager = wm or getattr(bpy.context, 'window_manager', None)
+    if manager is None:
+        return None
+    for win in manager.windows:
+        if win.as_pointer() == _RENAMER_WINDOW_PTR:
+            return win
+    return None
+
+
+def _is_renamer_window(context):
+    if not _RENAMER_WINDOW_PTR or context is None:
+        return False
+    win = getattr(context, 'window', None)
+    return win is not None and win.as_pointer() == _RENAMER_WINDOW_PTR
+
+
+def _install_pref_panel_guards():
+    for name in ('USERPREF_PT_developer_tools', 'USERPREF_PT_save_preferences'):
+        cls = getattr(bpy.types, name, None)
+        if cls is None or cls in _GUARDED_PREF_POLLS:
+            continue
+        orig_poll = cls.__dict__.get('poll')
+        if orig_poll is None:
+            continue
+        orig_func = orig_poll.__func__ if isinstance(orig_poll, classmethod) else orig_poll
+
+        @classmethod
+        def _guarded_poll(panel_cls, context, _orig=orig_func):
+            if _is_renamer_window(context):
+                return False
+            return _orig(panel_cls, context)
+
+        _GUARDED_PREF_POLLS[cls] = orig_poll
+        cls.poll = _guarded_poll
+
+
+def _remove_pref_panel_guards():
+    for cls, orig_poll in list(_GUARDED_PREF_POLLS.items()):
+        try:
+            cls.poll = orig_poll
+        except (ReferenceError, AttributeError, TypeError):
+            pass
+    _GUARDED_PREF_POLLS.clear()
+
+
+def _cleanup_renamer_window_state():
+    global _RENAMER_WINDOW_PTR, _SAVED_ACTIVE_SECTION
+    _RENAMER_WINDOW_PTR = 0
+    if _SAVED_ACTIVE_SECTION is not None:
+        prefs = getattr(bpy.context, 'preferences', None)
+        if prefs is not None:
+            try:
+                prefs.active_section = _SAVED_ACTIVE_SECTION
+            except (TypeError, ValueError, AttributeError):
+                pass
+        _SAVED_ACTIVE_SECTION = None
+    _remove_pref_panel_guards()
+    if bpy.app.timers.is_registered(_watch_renamer_window):
+        bpy.app.timers.unregister(_watch_renamer_window)
+
+
+def _watch_renamer_window():
+    if not _RENAMER_WINDOW_PTR:
+        return None
+    if _find_renamer_window() is None:
+        _cleanup_renamer_window_state()
+        return None
+    return 0.4
+
+
+def _tag_all_windows_redraw(wm=None):
+    manager = wm or getattr(bpy.context, 'window_manager', None)
+    if manager is None:
+        return
+    for win in manager.windows:
+        screen = getattr(win, 'screen', None)
+        if screen is None:
+            continue
+        for area in screen.areas:
+            area.tag_redraw()
+
+
+def _close_renamer_window_deferred():
+    win = _find_renamer_window()
+    _cleanup_renamer_window_state()
+    if win is not None:
+        try:
+            with bpy.context.temp_override(window=win):
+                bpy.ops.wm.window_close()
+        except (RuntimeError, ReferenceError, AttributeError):
+            pass
+    _tag_all_windows_redraw()
+    return None
+
+
+def _schedule_close_renamer_window():
+    global _RENAMER_WINDOW_PTR
+    # 立即解除窗口指针标记，避免关闭过渡期间重绘面板
+    win = _find_renamer_window()
+    if win is None:
+        _cleanup_renamer_window_state()
+        return
+    if not bpy.app.timers.is_registered(_close_renamer_window_deferred):
+        bpy.app.timers.register(_close_renamer_window_deferred, first_interval=0.0)
+
+
+def _open_renamer_floating_window(context):
+    global _RENAMER_WINDOW_PTR, _SAVED_ACTIVE_SECTION
+    if bpy.app.background:
+        return None
+    wm = getattr(context, 'window_manager', None)
+    if wm is None:
+        return None
+
+    existing_win = _find_renamer_window(wm)
+    if existing_win is not None and existing_win.screen is not None:
+        for area in existing_win.screen.areas:
+            area.tag_redraw()
+        return existing_win
+
+    before_ptrs = {w.as_pointer() for w in wm.windows}
+    has_open_pref = any(
+        area.type == 'PREFERENCES'
+        for win in wm.windows
+        if win.screen is not None
+        for area in win.screen.areas
+    )
+
+    prefs = getattr(context, 'preferences', None)
+    prev_section = prefs.active_section if prefs is not None else None
+    _install_pref_panel_guards()
+
+    opened = False
+    try:
+        if not has_open_pref:
+            if prefs is not None:
+                prefs.active_section = 'DEVELOPER_TOOLS'
+            res = bpy.ops.screen.userpref_show('INVOKE_DEFAULT')
+            opened = ('FINISHED' in res)
+        if not opened:
+            target_area = getattr(context, 'area', None)
+            if target_area is None and getattr(context, 'screen', None) is not None and context.screen.areas:
+                target_area = context.screen.areas[0]
+            if target_area is not None:
+                with context.temp_override(window=context.window, area=target_area):
+                    res = bpy.ops.screen.area_dupli('INVOKE_DEFAULT')
+                    opened = ('FINISHED' in res)
+    except (RuntimeError, AttributeError, TypeError):
+        opened = False
+
+    new_win = next((w for w in wm.windows if w.as_pointer() not in before_ptrs), None)
+    if not opened or new_win is None or new_win.screen is None or not new_win.screen.areas:
+        if prefs is not None and prev_section is not None:
+            try:
+                prefs.active_section = prev_section
+            except (TypeError, ValueError, AttributeError):
+                pass
+        _remove_pref_panel_guards()
+        return None
+
+    _RENAMER_WINDOW_PTR = new_win.as_pointer()
+    _SAVED_ACTIVE_SECTION = prev_section
+    if prefs is not None:
+        prefs.active_section = 'DEVELOPER_TOOLS'
+
+    area = new_win.screen.areas[0]
+    if area.type != 'PREFERENCES':
+        area.type = 'PREFERENCES'
+    space = getattr(getattr(area, 'spaces', None), 'active', None)
+    if space is not None:
+        space.show_region_header = False
+        space.show_region_ui = False
+        if hasattr(space, 'filter_text'):
+            space.filter_text = ''
+
+    if not bpy.app.timers.is_registered(_watch_renamer_window):
+        bpy.app.timers.register(_watch_renamer_window, first_interval=0.4)
+    area.tag_redraw()
+    return new_win
+
+
+def _draw_batch_rename_body(layout, state, *, show_refresh=True):
+    # 1. 作用范围栏
+    top_row = layout.row(align=True)
+    scope_row = top_row.row(align=True)
+    scope_row.prop(state, 'scope', expand=True)
+    top_row.separator(factor=1.2)
+    top_row.prop(state, 'clean_data_names')
+    if show_refresh:
+        top_row.separator(factor=0.6)
+        top_row.operator('uvmm.batch_rename_refresh_preview', text='', icon='FILE_REFRESH')
+
+    # 2. 规则卡片：移除前缀
+    prefix_box = layout.box()
+    p_head = prefix_box.row(align=True)
+    p_head.prop(state, 'enable_remove_prefix', text='移除前缀')
+    if state.enable_remove_prefix:
+        p_mode = p_head.row(align=True)
+        p_mode.prop(state, 'prefix_mode', expand=True)
+        p_row = prefix_box.row(align=True)
+        if state.prefix_mode == 'PATTERN':
+            p_row.prop(state, 'prefix_pattern', text='样式')
+            p_row.separator(factor=0.8)
+            p_row.prop(state, 'prefix_match_digits', text='识别数字')
+        else:
+            p_row.prop(state, 'prefix_count', text='移除开头字符数')
+
+    # 3. 规则卡片：移除后缀
+    suffix_box = layout.box()
+    s_head = suffix_box.row(align=True)
+    s_head.prop(state, 'enable_remove_suffix', text='移除后缀')
+    if state.enable_remove_suffix:
+        s_mode = s_head.row(align=True)
+        s_mode.prop(state, 'suffix_mode', expand=True)
+        s_row = suffix_box.row(align=True)
+        if state.suffix_mode == 'PATTERN':
+            s_row.prop(state, 'suffix_pattern', text='样式')
+            s_row.separator(factor=0.8)
+            s_row.prop(state, 'suffix_match_digits', text='识别数字')
+        else:
+            s_row.prop(state, 'suffix_count', text='移除末尾字符数')
+
+    # 4. 实时双栏预览区（左：当前名称 → 右：修改后名称）
+    preview_box = layout.box()
+    summary_row = preview_box.row(align=True)
+    summary_text = f'共 {state.preview_total_count} 个物体，将修改 {state.preview_changed_count} 个'
+    if state.preview_invalid_count:
+        summary_text += f'（{state.preview_invalid_count} 个结果为空将跳过）'
+    summary_row.label(text=summary_text, icon='OUTLINER')
+    summary_row.prop(state, 'only_show_changed')
+
+    header_split = preview_box.row(align=True).split(factor=0.46, align=True)
+    header_split.label(text='当前名称')
+    header_rest = header_split.split(factor=0.09, align=True)
+    header_mid = header_rest.row(align=True)
+    header_mid.alignment = 'CENTER'
+    header_mid.label(text='→')
+    header_rest.label(text='修改后名称')
+
+    preview_box.template_list(
+        'UVMM_UL_BatchRenamePreview',
+        '',
+        state,
+        'preview_items',
+        state,
+        'preview_index',
+        rows=10,
+        maxrows=40,
+    )
+
+
+class UVMM_OT_BatchRenamePreviewRow(Operator):
+    bl_idname = 'uvmm.batch_rename_preview_row'
+    bl_label = '完整名称'
+    bl_description = '显示完整名称并选中该行'
+    bl_options = {'INTERNAL'}
+
+    index: IntProperty(default=0, options={'HIDDEN'})
+    full_name: StringProperty(default='', options={'HIDDEN'})
+    column_kind: StringProperty(default='OLD', options={'HIDDEN'})
+
+    @classmethod
+    def description(cls, context, properties):
+        if not properties.full_name:
+            return cls.bl_description
+        if properties.column_kind == 'NEW':
+            return f'修改后名称：{properties.full_name}'
+        if properties.column_kind == 'OLD':
+            return f'当前名称：{properties.full_name}'
+        return properties.full_name
+
+    def execute(self, context):
+        state = getattr(context.window_manager, 'uvmm_batch_renamer', None)
+        if state is not None and 0 <= self.index < len(state.preview_items):
+            state.preview_index = self.index
+        return {'FINISHED'}
+
+
+class UVMM_OT_BatchRenameRefreshPreview(Operator):
+    bl_idname = 'uvmm.batch_rename_refresh_preview'
+    bl_label = '刷新预览列表'
+    bl_description = '重新读取场景选中或可见物体并更新预览列表'
+    bl_options = {'INTERNAL'}
+
+    def execute(self, context):
+        state = getattr(context.window_manager, 'uvmm_batch_renamer', None)
+        if state is not None:
+            refresh_batch_rename_preview(state, context)
+        return {'FINISHED'}
+
+
+class UVMM_OT_BatchRenameConfirm(Operator):
+    bl_idname = 'uvmm.batch_rename_confirm'
+    bl_label = '确定'
+    bl_description = '执行批量重命名并关闭窗口'
+    bl_options = {'UNDO'}
+
+    def execute(self, context):
+        state = context.window_manager.uvmm_batch_renamer
+        if not state.enable_remove_prefix and not state.enable_remove_suffix:
+            self.report({'WARNING'}, '请至少启用一项重命名规则（移除前缀或移除后缀）')
+            return {'CANCELLED'}
+
+        result = execute_batch_rename(context, state)
+        refresh_batch_rename_preview(state, context)
+        msg = (
+            f"批量重命名完成：匹配 {result['matched_objects']} 个，"
+            f"已修改物体名 {result['renamed_objects']} 个、数据块名 {result['renamed_data']} 个"
+        )
+        if result['skipped_invalid']:
+            msg += f"，跳过空名结果 {result['skipped_invalid']} 个"
+        self.report({'INFO'}, msg)
+        _schedule_close_renamer_window()
+        return {'FINISHED'}
+
+
+class UVMM_OT_BatchRenameCancel(Operator):
+    bl_idname = 'uvmm.batch_rename_cancel'
+    bl_label = '取消'
+    bl_description = '关闭批量重命名窗口（不修改任何名称）'
+    bl_options = {'INTERNAL'}
+
+    def execute(self, context):
+        _schedule_close_renamer_window()
+        return {'FINISHED'}
+
+
+class USERPREF_PT_UVMMBatchRenamerMain(bpy.types.Panel):
+    bl_label = '批量重命名'
+    bl_space_type = 'PREFERENCES'
+    bl_region_type = 'WINDOW'
+    bl_context = 'developer_tools'
+    bl_options = {'HIDE_HEADER'}
+
+    @classmethod
+    def poll(cls, context):
+        return _is_renamer_window(context)
+
+    def draw(self, context):
+        layout = self.layout
+        state = context.window_manager.uvmm_batch_renamer
+        header = layout.row(align=True)
+        header.label(text='批量重命名（可拖拽窗口边缘调整大小）', icon='FONT_DATA')
+        _draw_batch_rename_body(layout, state, show_refresh=True)
+
+
+class USERPREF_PT_UVMMBatchRenamerFooter(bpy.types.Panel):
+    bl_label = '批量重命名确认栏'
+    bl_space_type = 'PREFERENCES'
+    bl_region_type = 'EXECUTE'
+    bl_options = {'HIDE_HEADER'}
+
+    @classmethod
+    def poll(cls, context):
+        return _is_renamer_window(context)
+
+    def draw(self, context):
+        layout = self.layout
+        row = layout.row()
+        row.alignment = 'RIGHT'
+        sub = row.row(align=False)
+        sub.ui_units_x = 14
+        sub.operator('uvmm.batch_rename_confirm', text='确定', icon='CHECKMARK')
+        sub.operator('uvmm.batch_rename_cancel', text='取消', icon='X')
+
+
 class UVMM_UL_BatchRenamePreview(UIList):
     bl_idname = 'UVMM_UL_BatchRenamePreview'
 
@@ -1179,9 +1560,17 @@ class UVMM_UL_BatchRenamePreview(UIList):
 
         split = row.split(factor=0.46, align=True)
         left = split.row(align=True)
-        left.label(text=item.old_name, icon=item.icon_name or 'OBJECT_DATA')
+        left.alignment = 'LEFT'
+        left_op = left.operator(
+            'uvmm.batch_rename_preview_row',
+            text=item.old_name,
+            emboss=False,
+        )
+        left_op.index = index
+        left_op.full_name = item.old_name
+        left_op.column_kind = 'OLD'
 
-        rest = split.split(factor=0.12, align=True)
+        rest = split.split(factor=0.09, align=True)
         mid = rest.row(align=True)
         mid.alignment = 'CENTER'
         if item.is_invalid:
@@ -1190,11 +1579,26 @@ class UVMM_UL_BatchRenamePreview(UIList):
             mid.label(text='→')
 
         right = rest.row(align=True)
+        right.alignment = 'LEFT'
         if item.is_invalid:
             right.alert = True
-            right.label(text='（删后为空，跳过）')
+            right_op = right.operator(
+                'uvmm.batch_rename_preview_row',
+                text='（删后为空，跳过）',
+                emboss=False,
+            )
+            right_op.index = index
+            right_op.full_name = f'{item.old_name}（按当前规则移除后名称为空，将跳过）'
+            right_op.column_kind = 'INFO'
         else:
-            right.label(text=item.new_name)
+            right_op = right.operator(
+                'uvmm.batch_rename_preview_row',
+                text=item.new_name,
+                emboss=False,
+            )
+            right_op.index = index
+            right_op.full_name = item.new_name
+            right_op.column_kind = 'NEW'
 
 
 class UVMM_OT_CleanObjectSuffixes(Operator):
@@ -1209,86 +1613,24 @@ class UVMM_OT_CleanObjectSuffixes(Operator):
         state.scope = 'SELECTED' if context.selected_objects else 'VISIBLE'
         refresh_batch_rename_preview(state, context)
 
+        if _open_renamer_floating_window(context) is not None:
+            return {'FINISHED'}
+
+        # 无头/异常环境下退回内嵌弹窗
         win = context.window
         if win is not None and win.width > 0 and win.height > 0:
             try:
                 center_x = int(win.width // 2)
-                # invoke_props_dialog 会从光标位置向下展开，适当上移 Y 使整个弹窗视觉居中
                 center_y = int(min(win.height - 60, win.height // 2 + 190))
                 win.cursor_warp(center_x, center_y)
             except Exception:
                 pass
 
-        return context.window_manager.invoke_props_dialog(self, width=560)
+        return context.window_manager.invoke_props_dialog(self, width=680)
 
     def draw(self, context):
-        layout = self.layout
         state = context.window_manager.uvmm_batch_renamer
-
-        # 1. 作用范围栏
-        top_row = layout.row(align=True)
-        scope_row = top_row.row(align=True)
-        scope_row.prop(state, 'scope', expand=True)
-        top_row.separator(factor=1.5)
-        top_row.prop(state, 'clean_data_names')
-
-        # 2. 规则卡片：移除前缀
-        prefix_box = layout.box()
-        p_head = prefix_box.row(align=True)
-        p_head.prop(state, 'enable_remove_prefix', text='移除前缀')
-        if state.enable_remove_prefix:
-            p_mode = p_head.row(align=True)
-            p_mode.prop(state, 'prefix_mode', expand=True)
-            p_row = prefix_box.row(align=True)
-            if state.prefix_mode == 'PATTERN':
-                p_row.prop(state, 'prefix_pattern', text='样式')
-                p_row.separator(factor=0.8)
-                p_row.prop(state, 'prefix_match_digits', text='识别数字')
-            else:
-                p_row.prop(state, 'prefix_count', text='移除开头字符数')
-
-        # 3. 规则卡片：移除后缀
-        suffix_box = layout.box()
-        s_head = suffix_box.row(align=True)
-        s_head.prop(state, 'enable_remove_suffix', text='移除后缀')
-        if state.enable_remove_suffix:
-            s_mode = s_head.row(align=True)
-            s_mode.prop(state, 'suffix_mode', expand=True)
-            s_row = suffix_box.row(align=True)
-            if state.suffix_mode == 'PATTERN':
-                s_row.prop(state, 'suffix_pattern', text='样式')
-                s_row.separator(factor=0.8)
-                s_row.prop(state, 'suffix_match_digits', text='识别数字')
-            else:
-                s_row.prop(state, 'suffix_count', text='移除末尾字符数')
-
-        # 4. 实时双栏预览区（左：当前名称 → 右：修改后名称）
-        preview_box = layout.box()
-        summary_row = preview_box.row(align=True)
-        summary_text = f'共 {state.preview_total_count} 个物体，将修改 {state.preview_changed_count} 个'
-        if state.preview_invalid_count:
-            summary_text += f'（{state.preview_invalid_count} 个结果为空将跳过）'
-        summary_row.label(text=summary_text, icon='OUTLINER')
-        summary_row.prop(state, 'only_show_changed')
-
-        header_split = preview_box.row(align=True).split(factor=0.46, align=True)
-        header_split.label(text='当前名称')
-        header_rest = header_split.split(factor=0.12, align=True)
-        header_mid = header_rest.row(align=True)
-        header_mid.alignment = 'CENTER'
-        header_mid.label(text='→')
-        header_rest.label(text='修改后名称')
-
-        preview_box.template_list(
-            'UVMM_UL_BatchRenamePreview',
-            '',
-            state,
-            'preview_items',
-            state,
-            'preview_index',
-            rows=9,
-            maxrows=14,
-        )
+        _draw_batch_rename_body(self.layout, state, show_refresh=False)
 
     def execute(self, context):
         state = context.window_manager.uvmm_batch_renamer
@@ -1382,6 +1724,12 @@ class UVMM_OT_CleanDuplicateImages(Operator):
 _OPERATOR_CLASSES = (
     UVMMBatchRenamePreviewItem,
     UVMMBatchRenamerState,
+    UVMM_OT_BatchRenamePreviewRow,
+    UVMM_OT_BatchRenameRefreshPreview,
+    UVMM_OT_BatchRenameConfirm,
+    UVMM_OT_BatchRenameCancel,
+    USERPREF_PT_UVMMBatchRenamerMain,
+    USERPREF_PT_UVMMBatchRenamerFooter,
     UVMM_UL_BatchRenamePreview,
     UVMM_OT_CleanObjectSuffixes,
     UVMM_OT_CleanDuplicateMaterials,
@@ -1397,6 +1745,9 @@ def register():
 
 
 def unregister():
+    if bpy.app.timers.is_registered(_close_renamer_window_deferred):
+        bpy.app.timers.unregister(_close_renamer_window_deferred)
+    _cleanup_renamer_window_state()
     if hasattr(bpy.types.WindowManager, 'uvmm_batch_renamer'):
         del bpy.types.WindowManager.uvmm_batch_renamer
     for cls in reversed(_OPERATOR_CLASSES):
