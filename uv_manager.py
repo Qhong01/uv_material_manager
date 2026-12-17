@@ -1,6 +1,7 @@
 import bpy
 import json
 import bmesh
+from .uv_bake.operator import UV_OT_HardSurfaceAuto
 from mathutils import Vector
 from bpy.types import Operator, UIList, PropertyGroup
 from bpy.props import IntProperty, PointerProperty, StringProperty
@@ -9,6 +10,9 @@ from bpy.app.handlers import persistent
 
 class UVOperationStatus(PropertyGroup):
     message: StringProperty()
+    stack_mirrors: bpy.props.BoolProperty(
+        name="镜像叠放", default=True,
+        description="匹配局部 X=0 两侧的对称岛，叠放时额外生成不重叠的 Bake 层")
 
 
 def set_uv_status(context, message):
@@ -1106,6 +1110,7 @@ class UV_OT_PasteToActiveLayer(Operator):
 
 classes = (
     UVOperationStatus,
+    UV_OT_HardSurfaceAuto,
     UV_OT_AddLayer,
     UV_OT_RemoveLayer,
     UV_OT_SyncLayers,

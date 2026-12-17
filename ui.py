@@ -461,6 +461,9 @@ class VIEW3D_PT_UVLayerManager(Panel):
                 icon='PASTEDOWN',
                 text="粘贴到当前层"
             )
+            row = layout.row(align=True)
+            row.operator("uv.uvmm_hard_surface_auto", icon='UV')
+            row.prop(context.scene.um_uv_operation_status, "stack_mirrors")
         else:
             layout.label(text="请选择网格物体", icon='ERROR')
 
